@@ -870,6 +870,94 @@ kernel void ink_kv_commit_pf_swa(
     }
 }
 
+// Forked-prefix Global KV Cache Write (FP16): stores branch suffix positions [prefix_len, ...)
+// into compact fork_k/fork_v [fork_slots, suf_stride, 8, 128] for slots 1..fork_slots.
+// grid (M, 8, 1), 128 threads
+kernel void ink_kv_norm_store_fork_f16(
+    device const float* k_in   [[buffer(0)]],
+    device const float* v_in   [[buffer(1)]],
+    device half* fork_k        [[buffer(2)]],
+    device half* fork_v        [[buffer(3)]],
+    device const int* slot_ids [[buffer(4)]],
+    device const int* pos_buf  [[buffer(5)]],
+    constant int& prefix_len   [[buffer(6)]],
+    constant int& suf_stride   [[buffer(7)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]) {
+    threadgroup float sh[4];
+    const int m = int(tgp.x), kh = int(tgp.y);
+    const int fslot = slot_ids[m] - 1;
+    const int fpos = pos_buf[m] - prefix_len;
+
+    device const float* kp = k_in + ((size_t)m * INK_NKV + kh) * INK_HD;
+    const float kv = kp[tid];
+    const float kss = ops_tg_sum(kv * kv, sh, tid, 128);
+    const float kfac = min(1.0f, 22.627416997969522f / (sqrt(kss) + 1e-6f));
+
+    device const float* vp = v_in + ((size_t)m * INK_NKV + kh) * INK_HD;
+    const float vv = vp[tid];
+    const float vss = ops_tg_sum(vv * vv, sh, tid, 128);
+    const float vfac = rsqrt(vss / float(INK_HD) + INK_RMS_EPS);
+
+    const size_t dst_off = (((size_t)fslot * suf_stride + fpos) * INK_NKV + kh) * INK_HD + tid;
+    fork_k[dst_off] = half(kv * kfac);
+    fork_v[dst_off] = half(vv * vfac);
+}
+
+// Forked-prefix Global KV Cache Write (FP8_E4M3FN)
+// grid (M, 8, 1), 128 threads
+kernel void ink_kv_norm_store_fork_fp8(
+    device const float* k_in   [[buffer(0)]],
+    device const float* v_in   [[buffer(1)]],
+    device uchar* fork_k       [[buffer(2)]],
+    device uchar* fork_v       [[buffer(3)]],
+    device const int* slot_ids [[buffer(4)]],
+    device const int* pos_buf  [[buffer(5)]],
+    constant int& prefix_len   [[buffer(6)]],
+    constant int& suf_stride   [[buffer(7)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]) {
+    threadgroup float sh[4];
+    const int m = int(tgp.x), kh = int(tgp.y);
+    const int fslot = slot_ids[m] - 1;
+    const int fpos = pos_buf[m] - prefix_len;
+
+    device const float* kp = k_in + ((size_t)m * INK_NKV + kh) * INK_HD;
+    const float kv = kp[tid];
+    const float kss = ops_tg_sum(kv * kv, sh, tid, 128);
+    const float kfac = min(1.0f, 22.627416997969522f / (sqrt(kss) + 1e-6f));
+
+    device const float* vp = v_in + ((size_t)m * INK_NKV + kh) * INK_HD;
+    const float vv = vp[tid];
+    const float vss = ops_tg_sum(vv * vv, sh, tid, 128);
+    const float vfac = rsqrt(vss / float(INK_HD) + INK_RMS_EPS);
+
+    const size_t dst_off = (((size_t)fslot * suf_stride + fpos) * INK_NKV + kh) * INK_HD + tid;
+    fork_k[dst_off] = ops_f32_to_fp8_e4m3(kv * kfac);
+    fork_v[dst_off] = ops_f32_to_fp8_e4m3(vv * vfac);
+}
+
+// Broadcast live SWA ring window [r0 .. r0 + n_live) mod swa_stride from prefix_slot to branch slots 1..n_forks.
+// Each row is 1024 elements: 128 uint4s in FP16, 64 uint4s in FP8.
+// grid (n_live, n_forks, 1), 128 threads
+kernel void ink_copy_swa_prefix_to_forks(
+    device uint4* k_cache     [[buffer(0)]],
+    device uint4* v_cache     [[buffer(1)]],
+    constant int& prefix_slot [[buffer(2)]],
+    constant int& r0          [[buffer(3)]],
+    constant int& swa_stride  [[buffer(4)]],
+    constant int& row_u4      [[buffer(5)]],  // 128 for FP16, 64 for FP8
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]) {
+    if (int(tid) >= row_u4) return;
+    const int ring_pos = (r0 + int(tgp.x)) % swa_stride;
+    const int dst_slot = int(tgp.y) + 1;
+    const size_t src_idx = ((size_t)prefix_slot * swa_stride + ring_pos) * (size_t)row_u4 + tid;
+    const size_t dst_idx = ((size_t)dst_slot * swa_stride + ring_pos) * (size_t)row_u4 + tid;
+    k_cache[dst_idx] = k_cache[src_idx];
+    v_cache[dst_idx] = v_cache[src_idx];
+}
+
 // ============================================================================
 // 6. Fused RelPos + Sink 24:8 GQA Flash Attention + Sigmoid Gate
 //    Computes exact:
@@ -1149,6 +1237,263 @@ kernel void ink_relpos_gqa_splitk_reduce(
     const size_t out_off = ((size_t)m * INK_NH + h) * INK_HD + tid;
     const float g = gate_buf[out_off];
     attn_out[out_off] = (acc / gl) * (1.0f / (1.0f + exp(-g)));
+}
+
+// ============================================================================
+// 6c. Opt-in Forked-Prefix Global RelPos + Sink 24:8 GQA Flash Attention
+//     Reads frozen prefix [0, prefix_len) from k_cache/v_cache[prefix_slot]
+//     and branch suffix [prefix_len, qpos] from fork_k/fork_v[slot - 1].
+// ============================================================================
+struct InkForkAttnArgs {
+    int M;
+    int rel_extent;
+    int kv_stride;
+    int kv_fp8;
+    float scale;
+    int prefix_slot;
+    int prefix_len;
+    int suf_stride;
+};
+
+kernel void ink_relpos_sink_gqa_fork(
+    device const float* q_buf        [[buffer(0)]],  // [M, 24, 128]
+    device const float* r_buf        [[buffer(1)]],  // [M, 24, 16]
+    device const half* rel_proj_t    [[buffer(2)]],  // [1025, 16]
+    device const float* sinks_buf    [[buffer(3)]],  // [M, 24]
+    device const float* gate_buf     [[buffer(4)]],  // [M, 24, 128]
+    device const half* k_cache       [[buffer(5)]],  // [base_slots, kv_stride, 8, 128]
+    device const half* v_cache       [[buffer(6)]],  // [base_slots, kv_stride, 8, 128]
+    device const half* fork_k        [[buffer(7)]],  // [fork_slots, suf_stride, 8, 128]
+    device const half* fork_v        [[buffer(8)]],  // [fork_slots, suf_stride, 8, 128]
+    device const int* slot_ids       [[buffer(9)]],  // [M] (1..fork_slots)
+    device const int* pos_buf        [[buffer(10)]], // [M] (>= prefix_len)
+    device float* attn_out           [[buffer(11)]], // [M, 24, 128]
+    constant InkForkAttnArgs& A      [[buffer(12)]],
+    uint2 tgp  [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]) {
+    threadgroup float sh_m[4];
+    threadgroup float sh_l[4];
+    threadgroup float sh_o[4 * INK_HD];
+    threadgroup float sh_r[16];
+
+    const int m = int(tgp.x), h = int(tgp.y);
+    const int kh = h / 3;
+    const int fslot = slot_ids[m] - 1;
+    const int qpos = pos_buf[m];
+
+    if (sg == 0 && lane < 16) {
+        sh_r[lane] = r_buf[((size_t)m * INK_NH + h) * INK_DREL + lane];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float4 qv = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h) * INK_HD))[lane] * A.scale;
+    const int k_end = qpos + 1;
+    const int prefix_end = min(k_end, A.prefix_len);
+
+    float m_max = (sg == 0) ? sinks_buf[(size_t)m * INK_NH + h] : -1e30f;
+    float l_sum = (sg == 0) ? 1.0f : 0.0f;
+    float4 o_acc = float4(0.0f);
+
+    const size_t prefix_kv_base = (size_t)A.prefix_slot * A.kv_stride;
+    const size_t suf_kv_base = (size_t)fslot * A.suf_stride;
+
+    int k = int(sg);
+    for (; k < prefix_end; k += 4) {
+        const size_t kv_off = ((prefix_kv_base + k) * INK_NKV + kh) * INK_HD;
+        const float4 kv = ops_load_kv4(k_cache, kv_off, lane, A.kv_fp8);
+        float sc = simd_sum(dot(qv, kv));
+        const int dist = min(qpos - k, A.rel_extent);
+        float rb = (lane < 16) ? (sh_r[lane] * float(rel_proj_t[(size_t)dist * 16 + lane])) : 0.0f;
+        sc += simd_sum(rb);
+
+        const float mn = max(m_max, sc);
+        const float corr = exp(m_max - mn);
+        const float p = exp(sc - mn);
+        l_sum = l_sum * corr + p;
+        m_max = mn;
+        const float4 vv = ops_load_kv4(v_cache, kv_off, lane, A.kv_fp8);
+        o_acc = o_acc * corr + p * vv;
+    }
+    for (; k < k_end; k += 4) {
+        const size_t kv_off = ((suf_kv_base + (k - A.prefix_len)) * INK_NKV + kh) * INK_HD;
+        const float4 kv = ops_load_kv4(fork_k, kv_off, lane, A.kv_fp8);
+        float sc = simd_sum(dot(qv, kv));
+        const int dist = min(qpos - k, A.rel_extent);
+        float rb = (lane < 16) ? (sh_r[lane] * float(rel_proj_t[(size_t)dist * 16 + lane])) : 0.0f;
+        sc += simd_sum(rb);
+
+        const float mn = max(m_max, sc);
+        const float corr = exp(m_max - mn);
+        const float p = exp(sc - mn);
+        l_sum = l_sum * corr + p;
+        m_max = mn;
+        const float4 vv = ops_load_kv4(fork_v, kv_off, lane, A.kv_fp8);
+        o_acc = o_acc * corr + p * vv;
+    }
+
+    if (lane == 0) {
+        sh_m[sg] = m_max;
+        sh_l[sg] = l_sum;
+    }
+    *((threadgroup float4*)(sh_o + sg * INK_HD + lane * 4)) = o_acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0) {
+        float gm = max(max(sh_m[0], sh_m[1]), max(sh_m[2], sh_m[3]));
+        float gl = 0.0f;
+        float4 go = float4(0.0f);
+        for (int s = 0; s < 4; ++s) {
+            const float w = exp(sh_m[s] - gm);
+            gl += sh_l[s] * w;
+            go += (*((threadgroup float4*)(sh_o + s * INK_HD + lane * 4))) * w;
+        }
+        const float4 out_v = go * (1.0f / gl);
+        const float4 g_in = ((device const float4*)(gate_buf + ((size_t)m * INK_NH + h) * INK_HD))[lane];
+        const float4 g_sig = 1.0f / (1.0f + exp(-g_in));
+        ((device float4*)(attn_out + ((size_t)m * INK_NH + h) * INK_HD))[lane] = out_v * g_sig;
+    }
+}
+
+kernel void ink_relpos_gqa_splitk_fork(
+    device const float* q_buf        [[buffer(0)]],  // [M, 24, 128]
+    device const float* r_buf        [[buffer(1)]],  // [M, 24, 16]
+    device const half* rel_proj_t    [[buffer(2)]],  // [1025, 16]
+    device const half* k_cache       [[buffer(3)]],  // [base_slots, kv_stride, 8, 128]
+    device const half* v_cache       [[buffer(4)]],  // [base_slots, kv_stride, 8, 128]
+    device const half* fork_k        [[buffer(5)]],  // [fork_slots, suf_stride, 8, 128]
+    device const half* fork_v        [[buffer(6)]],  // [fork_slots, suf_stride, 8, 128]
+    device const int* slot_ids       [[buffer(7)]],  // [M] (1..fork_slots)
+    device const int* pos_buf        [[buffer(8)]],  // [M] (>= prefix_len)
+    device float* part_o             [[buffer(9)]],  // [M, 24, S_PARTS, 128]
+    device float* part_ml            [[buffer(10)]], // [M, 24, S_PARTS, 2]
+    constant InkForkAttnArgs& A      [[buffer(11)]],
+    uint3 tgp  [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]) {
+    constexpr int S_PARTS = 8;
+    threadgroup float sh_m[3][4];
+    threadgroup float sh_l[3][4];
+    threadgroup float sh_o[3][4 * INK_HD];
+    threadgroup float sh_r[3][16];
+
+    const int m = int(tgp.x), kh = int(tgp.y), sp = int(tgp.z);
+    const int h0 = kh * 3;
+    const int fslot = slot_ids[m] - 1;
+    const int qpos = pos_buf[m];
+
+    if (sg < 3 && lane < 16) {
+        sh_r[sg][lane] = r_buf[((size_t)m * INK_NH + h0 + int(sg)) * INK_DREL + lane];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float4 q0 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 0) * INK_HD))[lane] * A.scale;
+    const float4 q1 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 1) * INK_HD))[lane] * A.scale;
+    const float4 q2 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 2) * INK_HD))[lane] * A.scale;
+
+    const int k_hi = qpos + 1;
+    const int chunk = (k_hi + S_PARTS - 1) / S_PARTS;
+    const int p_start = sp * chunk;
+    const int p_end = min(k_hi, p_start + chunk);
+    const int p_prefix_end = min(p_end, A.prefix_len);
+
+    float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f;
+    float l0 = 0.0f,   l1 = 0.0f,   l2 = 0.0f;
+    float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f);
+
+    const size_t prefix_kv_base = (size_t)A.prefix_slot * A.kv_stride;
+    const size_t suf_kv_base = (size_t)fslot * A.suf_stride;
+
+    int k = p_start + int(sg);
+    for (; k < p_prefix_end; k += 4) {
+        const size_t kv_off = ((prefix_kv_base + k) * INK_NKV + kh) * INK_HD;
+        const float4 kv = ops_load_kv4(k_cache, kv_off, lane, A.kv_fp8);
+        const float4 vv = ops_load_kv4(v_cache, kv_off, lane, A.kv_fp8);
+        const int dist = min(qpos - k, A.rel_extent);
+        const float rp = (lane < 16) ? float(rel_proj_t[(size_t)dist * 16 + lane]) : 0.0f;
+
+        {
+            const float sc = simd_sum(dot(q0, kv)) + simd_sum((lane < 16) ? (sh_r[0][lane] * rp) : 0.0f);
+            const float mn = max(m0, sc);
+            const float corr = exp(m0 - mn);
+            const float p = exp(sc - mn);
+            l0 = l0 * corr + p; m0 = mn; o0 = o0 * corr + p * vv;
+        }
+        {
+            const float sc = simd_sum(dot(q1, kv)) + simd_sum((lane < 16) ? (sh_r[1][lane] * rp) : 0.0f);
+            const float mn = max(m1, sc);
+            const float corr = exp(m1 - mn);
+            const float p = exp(sc - mn);
+            l1 = l1 * corr + p; m1 = mn; o1 = o1 * corr + p * vv;
+        }
+        {
+            const float sc = simd_sum(dot(q2, kv)) + simd_sum((lane < 16) ? (sh_r[2][lane] * rp) : 0.0f);
+            const float mn = max(m2, sc);
+            const float corr = exp(m2 - mn);
+            const float p = exp(sc - mn);
+            l2 = l2 * corr + p; m2 = mn; o2 = o2 * corr + p * vv;
+        }
+    }
+    for (; k < p_end; k += 4) {
+        const size_t kv_off = ((suf_kv_base + (k - A.prefix_len)) * INK_NKV + kh) * INK_HD;
+        const float4 kv = ops_load_kv4(fork_k, kv_off, lane, A.kv_fp8);
+        const float4 vv = ops_load_kv4(fork_v, kv_off, lane, A.kv_fp8);
+        const int dist = min(qpos - k, A.rel_extent);
+        const float rp = (lane < 16) ? float(rel_proj_t[(size_t)dist * 16 + lane]) : 0.0f;
+
+        {
+            const float sc = simd_sum(dot(q0, kv)) + simd_sum((lane < 16) ? (sh_r[0][lane] * rp) : 0.0f);
+            const float mn = max(m0, sc);
+            const float corr = exp(m0 - mn);
+            const float p = exp(sc - mn);
+            l0 = l0 * corr + p; m0 = mn; o0 = o0 * corr + p * vv;
+        }
+        {
+            const float sc = simd_sum(dot(q1, kv)) + simd_sum((lane < 16) ? (sh_r[1][lane] * rp) : 0.0f);
+            const float mn = max(m1, sc);
+            const float corr = exp(m1 - mn);
+            const float p = exp(sc - mn);
+            l1 = l1 * corr + p; m1 = mn; o1 = o1 * corr + p * vv;
+        }
+        {
+            const float sc = simd_sum(dot(q2, kv)) + simd_sum((lane < 16) ? (sh_r[2][lane] * rp) : 0.0f);
+            const float mn = max(m2, sc);
+            const float corr = exp(m2 - mn);
+            const float p = exp(sc - mn);
+            l2 = l2 * corr + p; m2 = mn; o2 = o2 * corr + p * vv;
+        }
+    }
+
+    if (lane == 0) {
+        sh_m[0][sg] = m0; sh_l[0][sg] = l0;
+        sh_m[1][sg] = m1; sh_l[1][sg] = l1;
+        sh_m[2][sg] = m2; sh_l[2][sg] = l2;
+    }
+    *((threadgroup float4*)(sh_o[0] + sg * INK_HD + lane * 4)) = o0;
+    *((threadgroup float4*)(sh_o[1] + sg * INK_HD + lane * 4)) = o1;
+    *((threadgroup float4*)(sh_o[2] + sg * INK_HD + lane * 4)) = o2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg < 3) {
+        const int qi = int(sg);
+        const int h = h0 + qi;
+        const float gm = max(max(sh_m[qi][0], sh_m[qi][1]), max(sh_m[qi][2], sh_m[qi][3]));
+        float gl = 0.0f;
+        float4 go = float4(0.0f);
+        if (gm > -1e29f) {
+            for (int s = 0; s < 4; ++s) {
+                const float w = (sh_m[qi][s] > -1e29f) ? exp(sh_m[qi][s] - gm) : 0.0f;
+                gl += sh_l[qi][s] * w;
+                go += (*((threadgroup float4*)(sh_o[qi] + s * INK_HD + lane * 4))) * w;
+            }
+        }
+        const size_t pidx = ((size_t)m * INK_NH + h) * S_PARTS + sp;
+        ((device float4*)(part_o + pidx * INK_HD))[lane] = go;
+        if (lane == 0) {
+            part_ml[pidx * 2 + 0] = gm;
+            part_ml[pidx * 2 + 1] = gl;
+        }
+    }
 }
 
 // ============================================================================

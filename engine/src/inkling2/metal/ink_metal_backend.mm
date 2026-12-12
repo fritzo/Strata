@@ -179,6 +179,13 @@ public:
         return runner_.m5.active && runner_.use_dflash2;
     }
 
+    bool supports_fork() const noexcept override { return runner_.fork_slots > 0; }
+    int fork_slot_count() const noexcept override { return runner_.fork_slots; }
+    int fork_max_branch_tokens() const noexcept override { return runner_.fork_max_branch; }
+    bool seed_fork_slots(int prefix_slot, int prefix_len, int n_forks, std::string& err) override {
+        return runner_.seed_fork_slots(prefix_slot, prefix_len, n_forks, err);
+    }
+
     bool dspark_ready() const override { return runner_.use_dflash2 || runner_.use_dspark; }
 
     // The one drafter rule, principle 2 (strata/core/ink_draft_rule.hpp): on a Mac that pages its model a draft step reads more pages, so from 2048 tokens on the step is plain.
@@ -227,15 +234,18 @@ public:
             if (!mod_.load_from_model_file(cx_, model, err)) return false;
         }
         const int par = std::max(1, std::min(64, opts.parallel));
+        const int fork_w = std::max(0, std::min(63, opts.fork_slots));
+        const int total_slots = (fork_w > 0) ? std::min(64, std::max(par, 1 + fork_w)) : par;
         // Probe M5 Max config early to size batch_cap for chunk=8192 when STRATA_INK_M5MAX=1
         const auto m5_pre = ink_metal::M5MaxCfg::detect(cx_);
         int want_chunk = opts.chunk;
         if (m5_pre.active) {
             want_chunk = std::max(want_chunk, m5_pre.prefill_chunk);
-            if (par >= 8) want_chunk = std::min(want_chunk, 4096);  // Keep C16 RSS comfortably <= 40 GiB!
+            if (fork_w > 0 && total_slots >= 8) want_chunk = std::min(want_chunk, 2048);
+            else if (par >= 8) want_chunk = std::min(want_chunk, 4096);  // Keep C16 RSS comfortably <= 40 GiB!
             if (cx_.recommended_working_set() < (48ull << 30)) want_chunk = std::min(want_chunk, 2048);
         }
-        const int batch_cap = std::max(256, std::max(want_chunk, par));
+        const int batch_cap = std::max(256, std::max(want_chunk, total_slots));
         // DFlash 2 on Metal (kMetalDflash2Available): loaded only where it is validated, see the gate in ink_metal_runner.h (16 KiB-aligned SQ-20 pack, Apple M5 Max, not in the exact mode).
         // With the switch false the drafter is never loaded and plain decode is the tip's.
         const bool enable_draft = opts.enable_dspark &&
@@ -249,7 +259,8 @@ public:
         }
         if (!runner_.init(cx_, mod_, par, std::max(256, opts.max_ctx), batch_cap,
                           enable_draft, opts.vision_path, "",
-                          opts.kv_dtype == KvDtype::FP8_E4M3, err)) {
+                          opts.kv_dtype == KvDtype::FP8_E4M3, err,
+                          fork_w, opts.fork_max_branch)) {
             return false;
         }
         {
@@ -470,7 +481,7 @@ public:
                 // Split cleanly at slot boundaries when a multi-slot prefill batch exceeds slice_cap
                 // so each single-slot run stays contiguous and hits Metal 4 NAX FlashAttention-2!
                 int take = std::min(slice_cap, batch.n_tokens - off);
-                if (runner_.m5.active && take >= 64) {
+                if (runner_.m5.active && batch.fork_prefix_len == 0 && take >= 64) {
                     const int s0 = batch.slot_ids[off];
                     int run_end = off + 1;
                     while (run_end < off + take && batch.slot_ids[run_end] == s0 &&
@@ -484,6 +495,8 @@ public:
                 StepBatch sub;
                 sub.capture_taps = batch.capture_taps;
                 sub.img_embeds = batch.img_embeds;
+                sub.fork_prefix_slot = batch.fork_prefix_slot;
+                sub.fork_prefix_len = batch.fork_prefix_len;
                 int sub_want = 0;
                 for (int i = 0; i < take; ++i) {
                     const int k = off + i;
@@ -1021,8 +1034,10 @@ private:
         st.slot_ids = batch.slot_ids;
         st.pos = batch.pos;
         st.tok_ids = batch.token_ids;
+        st.fork_prefix_slot = batch.fork_prefix_slot;
+        st.fork_prefix_len = batch.fork_prefix_len;
         st.capture_taps = batch.capture_taps || runner_.use_dflash2;
-        if (st.M > 1 && st.M <= 8) {
+        if (st.M > 1 && st.M <= 8 && batch.fork_prefix_len == 0) {
             bool same_slot = true;
             for (int m = 1; m < st.M; ++m) if (st.slot_ids[m] != st.slot_ids[0]) { same_slot = false; break; }
             if (same_slot) {

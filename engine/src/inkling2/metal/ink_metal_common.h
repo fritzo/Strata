@@ -220,6 +220,19 @@ struct InkAttnArgs {
 };
 static_assert(sizeof(InkAttnArgs) == 32, "InkAttnArgs must be 32 B");
 
+// GPU-side forked-prefix Global attention dispatch arguments matching ink_metal_ops.metal
+struct InkForkAttnArgs {
+    int32_t M;           // total tokens in batch
+    int32_t rel_extent;  // 1024
+    int32_t kv_stride;   // per-slot Global KV capacity in kv_k/kv_v (max_ctx)
+    int32_t kv_fp8;      // 0 = FP16, 1 = FP8_E4M3
+    float scale;         // 1 / sqrt(128)
+    int32_t prefix_slot; // frozen prefix slot (usually 0)
+    int32_t prefix_len;  // prefix token count in kv_k/kv_v[prefix_slot]
+    int32_t suf_stride;  // per-branch suffix capacity in fork_glob_k/v (fork_max_branch)
+};
+static_assert(sizeof(InkForkAttnArgs) == 32, "InkForkAttnArgs must be 32 B");
+
 // Parse Section 0 JSON of Inkling-2-Mini .strata v1.1
 inline bool parse_ink_manifest(const std::string& json_text, InkManifest& m, std::string& err) {
     try {

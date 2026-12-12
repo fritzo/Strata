@@ -91,6 +91,8 @@ struct InkBatchStep {
     int tree_anchor_pos = 0;            // anchor_pos for tree root node 0
     std::vector<int32_t> tree_parent;   // [M], parent[0] = -1, parent[m] < m
     std::vector<uint32_t> tree_anc_mask;// [M], bit j set iff tree node j is an ancestor of m (inclusive)
+    int fork_prefix_slot = -1;          // >= 0 with fork_prefix_len > 0 activates forked Global KV read
+    int fork_prefix_len = 0;            // frozen prefix length in fork_prefix_slot
 };
 
 struct InkDraftTree {
@@ -171,9 +173,12 @@ struct InkMetalRunner {
     mtl::Pipeline p_sconv4_multi, p_sconv4_attn_res, p_moe_red8_sconv_add, p_sconv4_pf, p_sconv4_pf_commit;
     mtl::Pipeline p_sconv4_tree, p_sconv4_attn_res_tree, p_sconv4_mlp_add_tree, p_sconv4_tree_commit;
     mtl::Pipeline p_qr_clip_tau, p_kv_store_f16, p_kv_store_tree_f16, p_kv_tree_commit_f16;
+    mtl::Pipeline p_kv_store_fork_f16, p_kv_store_fork_fp8, p_copy_swa_prefix_to_forks;
     mtl::Pipeline p_relpos_gqa, p_relpos_gqa_splitk, p_relpos_gqa_splitk_red, p_relpos_tree_gqa_splitk;
+    mtl::Pipeline p_relpos_gqa_fork, p_relpos_gqa_splitk_fork;
     // the same three decode attention kernels with the FP8 KV read (M5 Max fast mode only; built from lib_ops_fp8, see ops_load_kv4)
     mtl::Pipeline p_relpos_gqa_fp8, p_relpos_gqa_splitk_fp8, p_relpos_tree_gqa_splitk_fp8;
+    mtl::Pipeline p_relpos_gqa_fork_fp8, p_relpos_gqa_splitk_fork_fp8;
     int lib_ops_fp8 = -1;
     std::string ops_src_text;
     mtl::Pipeline p_router_topk8, p_router_topk8_plan_m1, p_softcap, p_argmax_rows;
@@ -189,6 +194,9 @@ struct InkMetalRunner {
     bool use_dspark_meff = false;
 
     // Limits & capacities
+    int base_slots = 1;
+    int fork_slots = 0;
+    int fork_max_branch = 0;
     int max_slots = 1;
     int max_ctx = 8192;
     int max_batch = 512;  // max tokens per forward_batch chunk
@@ -198,9 +206,12 @@ struct InkMetalRunner {
 
     // KV Cache & ShortConv State Pools (allocated for max_slots)
     // 40 SWA visits -> ring [max_slots, swa_ring, 8, 128] FP16 per SWA visit
-    // 8 Global visits -> linear [max_slots, max_ctx, 8, 128] FP16 per Global visit
+    // 8 Global visits -> linear [base_slots, max_ctx, 8, 128] FP16 per Global visit
+    //                 + optional fork_glob [fork_slots, fork_max_branch, 8, 128] when fork_slots > 0
     std::vector<mtl::Buffer> kv_k;        // [48]
     std::vector<mtl::Buffer> kv_v;        // [48]
+    std::vector<mtl::Buffer> fork_glob_k; // [48] (allocated only for Global visits when fork_slots > 0)
+    std::vector<mtl::Buffer> fork_glob_v; // [48]
     std::vector<int> visit_kv_stride;     // [48]: swa_ring for SWA, max_ctx for global
 
     // ShortConv 3-lag history pools per visit: [48]
@@ -282,7 +293,8 @@ struct InkMetalRunner {
 
     bool init(mtl::Context& ctx, InkMetalModel& m, int slots, int ctx_len, int batch_cap,
               bool enable_dspark, const std::string& vision_path,
-              const std::string& kernel_dir, bool kv_fp8_asked, std::string& err) {
+              const std::string& kernel_dir, bool kv_fp8_asked, std::string& err,
+              int fork_w = 0, int fork_len = 512) {
         cx = &ctx;
         mod = &m;
         m5 = M5MaxCfg::detect(*cx);
@@ -291,7 +303,17 @@ struct InkMetalRunner {
             ::madvise(mod->base, mod->map_len, MADV_WILLNEED);
         }
         is_apple10 = cx->has_family_apple(10);
-        max_slots = std::max(1, std::min(64, slots));
+        base_slots = std::max(1, std::min(64, slots));
+        if (fork_w > 0) {
+            const int req_fork = std::max(1, std::min(63, fork_w));
+            max_slots = std::min(64, std::max(base_slots, 1 + req_fork));
+            fork_slots = max_slots - 1;
+            fork_max_branch = std::max(16, fork_len);
+        } else {
+            fork_slots = 0;
+            fork_max_branch = 0;
+            max_slots = base_slots;
+        }
         df2_slot_off.assign((size_t)max_slots, 0);
         df2_hw_ok = M5MaxCfg::hardware_matches(cx->device_name(), cx->has_family_apple(10), cx->supports_metal4(), cx->gpu_core_count(), cx->physical_memory_bytes());
         max_ctx = std::max(256, ctx_len);
@@ -433,6 +455,9 @@ struct InkMetalRunner {
         p_qr_clip_tau         = cx->pipeline(lib_ops, "ink_qr_clip_tau");
         p_kv_store_f16        = cx->pipeline(lib_ops, "ink_kv_norm_store_f16");
         p_kv_store_fp8        = cx->pipeline(lib_ops, "ink_kv_norm_store_fp8");
+        p_kv_store_fork_f16   = cx->pipeline(lib_ops, "ink_kv_norm_store_fork_f16");
+        p_kv_store_fork_fp8   = cx->pipeline(lib_ops, "ink_kv_norm_store_fork_fp8");
+        p_copy_swa_prefix_to_forks = cx->pipeline(lib_ops, "ink_copy_swa_prefix_to_forks");
         p_kv_store_pf_swa     = cx->pipeline(lib_ops, "ink_kv_norm_store_pf_swa_f16");
         p_kv_commit_pf_swa    = cx->pipeline(lib_ops, "ink_kv_commit_pf_swa");
         p_kv_store_tree_f16   = cx->pipeline(lib_ops, "ink_kv_store_tree_f16");
@@ -444,6 +469,8 @@ struct InkMetalRunner {
         p_relpos_gqa_splitk   = cx->pipeline(lib_ops, "ink_relpos_gqa_splitk");
         p_relpos_gqa_splitk_red = cx->pipeline(lib_ops, "ink_relpos_gqa_splitk_reduce");
         p_relpos_tree_gqa_splitk = cx->pipeline(lib_ops, "ink_relpos_tree_gqa_splitk");
+        p_relpos_gqa_fork     = cx->pipeline(lib_ops, "ink_relpos_sink_gqa_fork");
+        p_relpos_gqa_splitk_fork = cx->pipeline(lib_ops, "ink_relpos_gqa_splitk_fork");
         if (kv_is_fp8) {
             std::string why;
             lib_ops_fp8 = cx->compile_try({}, std::string("#define INK_KV_FP8_PATH 1\n") + ops_src_text, false, &why);
@@ -451,6 +478,8 @@ struct InkMetalRunner {
             p_relpos_gqa_fp8             = cx->pipeline(lib_ops_fp8, "ink_relpos_sink_gqa");
             p_relpos_gqa_splitk_fp8      = cx->pipeline(lib_ops_fp8, "ink_relpos_gqa_splitk");
             p_relpos_tree_gqa_splitk_fp8 = cx->pipeline(lib_ops_fp8, "ink_relpos_tree_gqa_splitk");
+            p_relpos_gqa_fork_fp8        = cx->pipeline(lib_ops_fp8, "ink_relpos_sink_gqa_fork");
+            p_relpos_gqa_splitk_fork_fp8 = cx->pipeline(lib_ops_fp8, "ink_relpos_gqa_splitk_fork");
         }
         p_router_topk8        = cx->pipeline(lib_ops, "ink_router_topk8");
         p_router_topk8_plan_m1 = cx->pipeline(lib_ops, "ink_router_topk8_plan_m1");
@@ -512,12 +541,14 @@ struct InkMetalRunner {
             const uint64_t cur_alloc = cx->allocated();
             if (ws_lim > (4ull << 30)) {
                 const uint64_t os_headroom = (ws_lim <= (14ull << 30)) ? (1024ull << 20) : (1536ull << 20);
-                // SWA KV (40 visits) + ShortConv + workspaces + compact DSpark SWA layers (0 & 2)
-                const size_t swa_kv_b = 40ul * (size_t)max_slots * (size_t)swa_ring * c.n_kv * c.head_dim * 4ul;
+                // SWA KV (40 visits) + ShortConv + workspaces + compact DSpark SWA layers (0 & 2) + optional fork Global KV
+                const size_t kv_pair_b = kv_is_fp8 ? 2ul : 4ul;
+                const size_t swa_kv_b = 40ul * (size_t)max_slots * (size_t)swa_ring * c.n_kv * c.head_dim * kv_pair_b;
+                const size_t fork_glob_b = 8ul * (size_t)fork_slots * (size_t)fork_max_branch * c.n_kv * c.head_dim * kv_pair_b;
                 const size_t sc_b = (size_t)c.n_visits * (size_t)max_slots * 3ul * (2ul * c.n_kv * c.head_dim + 2ul * c.hidden) * 4ul;
                 const size_t ws_b = 512ull << 20;
-                const uint64_t fixed_need = cur_alloc + swa_kv_b + sc_b + ws_b + os_headroom;
-                const size_t per_pos_glob = (8ul + (use_dspark ? 1ul : 0ul)) * (size_t)max_slots * c.n_kv * c.head_dim * 4ul;
+                const uint64_t fixed_need = cur_alloc + swa_kv_b + fork_glob_b + sc_b + ws_b + os_headroom;
+                const size_t per_pos_glob = (8ul * (size_t)base_slots * kv_pair_b + (use_dspark ? (size_t)max_slots * 4ul : 0ul)) * c.n_kv * c.head_dim;
                 if (ws_lim > fixed_need && per_pos_glob > 0) {
                     const int fit_ctx = (int)std::min<uint64_t>((uint64_t)max_ctx, ((ws_lim - fixed_need) / per_pos_glob) & ~63ull);
                     if (fit_ctx < max_ctx) {
@@ -542,6 +573,8 @@ struct InkMetalRunner {
                 swa_ring, c.swa_win, max_batch, swa_span_cap);
         kv_k.resize(c.n_visits);
         kv_v.resize(c.n_visits);
+        fork_glob_k.resize(c.n_visits);
+        fork_glob_v.resize(c.n_visits);
         visit_kv_stride.resize(c.n_visits);
         sc_hist_k.resize(c.n_visits);
         sc_hist_v.resize(c.n_visits);
@@ -558,12 +591,20 @@ struct InkMetalRunner {
         const size_t kv_elem_bytes = kv_is_fp8 ? 1ul : sizeof(uint16_t);
         for (int v = 0; v < c.n_visits; ++v) {
             const int ip = c.phys_for_visit(v);
-            const int stride = c.is_swa[ip] ? swa_ring : max_ctx;
+            const bool is_swa_v = (c.is_swa[ip] != 0);
+            const int stride = is_swa_v ? swa_ring : max_ctx;
+            const int kv_slots = is_swa_v ? max_slots : base_slots;
             visit_kv_stride[v] = stride;
-            const size_t kvb = (size_t)max_slots * stride * c.n_kv * c.head_dim * kv_elem_bytes;
+            const size_t kvb = (size_t)kv_slots * stride * c.n_kv * c.head_dim * kv_elem_bytes;
             kv_k[v] = cx->alloc(kvb);
             kv_v[v] = cx->alloc(kvb);
             kv_bytes_tot += 2 * kvb;
+            if (!is_swa_v && fork_slots > 0) {
+                const size_t fkvb = (size_t)fork_slots * (size_t)fork_max_branch * c.n_kv * c.head_dim * kv_elem_bytes;
+                fork_glob_k[v] = cx->alloc(fkvb);
+                fork_glob_v[v] = cx->alloc(fkvb);
+                kv_bytes_tot += 2 * fkvb;
+            }
             const size_t tkvb = 32ul * c.n_kv * c.head_dim * sizeof(uint16_t);
             tree_k[v] = cx->alloc(tkvb);
             tree_v[v] = cx->alloc(tkvb);
@@ -1064,6 +1105,57 @@ struct InkMetalRunner {
                 m5.active ? (m5.exact ? "EXACT" : "FAST") : "OFF",
                 kv_bytes_tot / (1024.0 * 1024.0), sc_bytes_tot / (1024.0 * 1024.0),
                 cx->allocated() / (1024.0 * 1024.0 * 1024.0));
+        if (fork_slots > 0) {
+            fprintf(stderr, "[ink_metal] fork pool ready: fork_slots=%d fork_max_branch=%d (base_slots=%d, total_slots=%d)\n",
+                    fork_slots, fork_max_branch, base_slots, max_slots);
+        }
+        return true;
+    }
+
+    // Seed branch slots 1..n_forks from prefix_slot's ShortConv 3-lag histories and live SWA-1024 KV ring.
+    // prefix_slot is read-only and remains completely unmutated.
+    bool seed_fork_slots(int prefix_slot, int prefix_len, int n_forks, std::string& err) {
+        if (fork_slots <= 0) { err = "fork slots not enabled"; return false; }
+        if (prefix_slot < 0 || prefix_slot >= base_slots) { err = "invalid fork prefix slot"; return false; }
+        if (prefix_len < 0 || prefix_len > max_ctx) { err = "invalid fork prefix_len"; return false; }
+        if (n_forks < 1 || n_forks > fork_slots) { err = "invalid n_forks"; return false; }
+        const auto& c = mod->man.c;
+        const size_t sc_kv_b = 3ul * (size_t)(c.n_kv * c.head_dim) * sizeof(float);
+        const size_t sc_d_b  = 3ul * (size_t)c.hidden * sizeof(float);
+        for (int v = 0; v < c.n_visits; ++v) {
+            const uint8_t* src_k = sc_hist_k[v].as<uint8_t>() + (size_t)prefix_slot * sc_kv_b;
+            const uint8_t* src_v = sc_hist_v[v].as<uint8_t>() + (size_t)prefix_slot * sc_kv_b;
+            const uint8_t* src_a = sc_hist_attn[v].as<uint8_t>() + (size_t)prefix_slot * sc_d_b;
+            const uint8_t* src_m = sc_hist_mlp[v].as<uint8_t>() + (size_t)prefix_slot * sc_d_b;
+            for (int f = 1; f <= n_forks; ++f) {
+                std::memcpy(sc_hist_k[v].as<uint8_t>() + (size_t)f * sc_kv_b, src_k, sc_kv_b);
+                std::memcpy(sc_hist_v[v].as<uint8_t>() + (size_t)f * sc_kv_b, src_v, sc_kv_b);
+                std::memcpy(sc_hist_attn[v].as<uint8_t>() + (size_t)f * sc_d_b, src_a, sc_d_b);
+                std::memcpy(sc_hist_mlp[v].as<uint8_t>() + (size_t)f * sc_d_b, src_m, sc_d_b);
+            }
+        }
+        if (prefix_len > 0) {
+            const int k0 = std::max(0, prefix_len - c.swa_win);
+            const int n_live = prefix_len - k0;
+            const int r0 = k0 % swa_ring;
+            const int row_u4 = kv_is_fp8 ? 64 : 128;
+            std::vector<mtl::Dispatch> ds;
+            ds.reserve(40);
+            for (int v = 0; v < c.n_visits; ++v) {
+                if (!c.is_swa[c.phys_for_visit(v)]) continue;
+                mtl::Dispatch d;
+                d.barrier = false;
+                d.p = &p_copy_swa_prefix_to_forks;
+                d.grid[0] = (uint32_t)n_live;
+                d.grid[1] = (uint32_t)n_forks;
+                d.tg[0] = 128;
+                d.args = {mtl::Arg::B(kv_k[v]), mtl::Arg::B(kv_v[v]),
+                          mtl::Arg::V(prefix_slot), mtl::Arg::V(r0),
+                          mtl::Arg::V(swa_ring), mtl::Arg::V(row_u4)};
+                ds.push_back(std::move(d));
+            }
+            cx->run_graph(ds);
+        }
         return true;
     }
 
@@ -1392,6 +1484,25 @@ struct InkMetalRunner {
         const int M = step.M;
         if (M <= 0 || M > max_batch) { err = "invalid batch M=" + std::to_string(M); return false; }
         const bool is_tree = step.is_tree;
+        const bool is_fork = (step.fork_prefix_len > 0);
+        if (is_fork) {
+            if (is_tree) { err = "cannot combine is_tree and fork_prefix_len"; return false; }
+            if (fork_slots <= 0) { err = "fork_prefix_len requires --fork-slots > 0"; return false; }
+            if (step.fork_prefix_slot < 0 || step.fork_prefix_slot >= base_slots || step.fork_prefix_len > max_ctx) {
+                err = "invalid fork prefix slot/len";
+                return false;
+            }
+            for (int m = 0; m < M; ++m) {
+                if (step.slot_ids[m] < 1 || step.slot_ids[m] > fork_slots) {
+                    err = "fork batch slot out of range 1.." + std::to_string(fork_slots);
+                    return false;
+                }
+                if (step.pos[m] < step.fork_prefix_len || step.pos[m] >= step.fork_prefix_len + fork_max_branch) {
+                    err = "fork batch pos out of suffix range";
+                    return false;
+                }
+            }
+        }
         if (is_tree) {
             if (M > 32 || (int)step.tree_parent.size() != M || (int)step.tree_anc_mask.size() != M) {
                 err = "invalid tree batch M=" + std::to_string(M);
@@ -1849,7 +1960,7 @@ struct InkMetalRunner {
             // 4-tap causal ShortConv on K & V + Q/R L2 clip & tau (ALL 3 run CONCURRENTLY -> saves 48 barriers!)
             const size_t sc_lbase = (size_t)ip * InkMetalModel::kSconvLayerFloats;
             bool use_mpp_attn = false;
-            if (!is_tree && use_mpp && n_active_slots == 1 && M >= 32) {
+            if (!is_tree && !is_fork && use_mpp && n_active_slots == 1 && M >= 32) {
                 use_mpp_attn = true;
                 for (int m = 1; m < M; ++m) if (step.pos[m] != step.pos[0] + m) { use_mpp_attn = false; break; }
             }
@@ -1884,6 +1995,16 @@ struct InkMetalRunner {
                     dkv.grid[0] = (uint32_t)M; dkv.grid[1] = (uint32_t)c.n_kv; dkv.tg[0] = 128;
                     dkv.args = {mtl::Arg::B(b_k), mtl::Arg::B(b_v),
                                 mtl::Arg::B(b_pf_k_f16), mtl::Arg::B(b_pf_v_f16), mtl::Arg::V(kv8_i)};
+                    ds.push_back(std::move(dkv));
+                } else if (is_fork && !is_swa) {
+                    mtl::Dispatch dkv;
+                    dkv.barrier = true;
+                    dkv.p = kv_is_fp8 ? &p_kv_store_fork_fp8 : &p_kv_store_fork_f16;
+                    dkv.grid[0] = (uint32_t)M; dkv.grid[1] = (uint32_t)c.n_kv; dkv.tg[0] = 128;
+                    dkv.args = {mtl::Arg::B(b_k), mtl::Arg::B(b_v),
+                                mtl::Arg::B(fork_glob_k[visit]), mtl::Arg::B(fork_glob_v[visit]),
+                                mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos),
+                                mtl::Arg::V(step.fork_prefix_len), mtl::Arg::V(fork_max_branch)};
                     ds.push_back(std::move(dkv));
                 } else {
                     mtl::Dispatch dkv;
@@ -1995,6 +2116,49 @@ struct InkMetalRunner {
                                        mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn),
                                        mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
                                        mtl::Arg::B(b_attn_out), mtl::Arg::V(ma)};
+                            ds.push_back(std::move(da));
+                        }
+                    } else if (is_fork && !is_swa) {
+                        InkForkAttnArgs fa{};
+                        fa.M = M;
+                        fa.rel_extent = c.rel_extent;
+                        fa.kv_stride = visit_kv_stride[visit];
+                        fa.kv_fp8 = kv_is_fp8 ? 1 : 0;
+                        fa.scale = 1.0f / std::sqrt((float)c.head_dim);
+                        fa.prefix_slot = step.fork_prefix_slot;
+                        fa.prefix_len = step.fork_prefix_len;
+                        fa.suf_stride = fork_max_branch;
+                        int max_p = 0;
+                        for (int m = 0; m < M; ++m) if (step.pos[m] > max_p) max_p = step.pos[m];
+                        const int splitk_min_p = is_apple10 ? 64 : 256;
+                        if (M <= 32 && max_p >= splitk_min_p) {
+                            mtl::Dispatch d1;
+                            d1.p = kv_is_fp8 ? &p_relpos_gqa_splitk_fork_fp8 : &p_relpos_gqa_splitk_fork;
+                            d1.grid[0] = (uint32_t)M; d1.grid[1] = (uint32_t)c.n_kv; d1.grid[2] = 8u; d1.tg[0] = 128;
+                            d1.args = {mtl::Arg::B(b_q), mtl::Arg::B(b_r),
+                                       mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
+                                       mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
+                                       mtl::Arg::B(fork_glob_k[visit]), mtl::Arg::B(fork_glob_v[visit]),
+                                       mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos),
+                                       mtl::Arg::B(b_attn_part_o), mtl::Arg::B(b_attn_part_ml), mtl::Arg::V(fa)};
+                            ds.push_back(std::move(d1));
+                            mtl::Dispatch d2;
+                            d2.p = &p_relpos_gqa_splitk_red;
+                            d2.grid[0] = (uint32_t)M; d2.grid[1] = (uint32_t)c.n_head; d2.tg[0] = 128;
+                            d2.args = {mtl::Arg::B(b_attn_part_o), mtl::Arg::B(b_attn_part_ml),
+                                       mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn), mtl::Arg::B(b_attn_out)};
+                            ds.push_back(std::move(d2));
+                        } else {
+                            mtl::Dispatch da;
+                            da.p = kv_is_fp8 ? &p_relpos_gqa_fork_fp8 : &p_relpos_gqa_fork;
+                            da.grid[0] = (uint32_t)M; da.grid[1] = (uint32_t)c.n_head; da.tg[0] = 128;
+                            da.args = {mtl::Arg::B(b_q), mtl::Arg::B(b_r),
+                                       mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
+                                       mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn),
+                                       mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
+                                       mtl::Arg::B(fork_glob_k[visit]), mtl::Arg::B(fork_glob_v[visit]),
+                                       mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos),
+                                       mtl::Arg::B(b_attn_out), mtl::Arg::V(fa)};
                             ds.push_back(std::move(da));
                         }
                     } else {

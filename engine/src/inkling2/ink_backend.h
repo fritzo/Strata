@@ -56,6 +56,8 @@ struct BackendOpts {
     std::string vision_path;
     std::string vision_reader = "auto";  // --vision-reader auto|gpu|cpu: which reader pictures use (ink_vision_policy.h); auto = the 24 GB rule on the card's real memory
     int vision_idle_s = -1;      // --vision-idle-s N: seconds without a picture before the NVIDIA GPU reader gives its memory back (< 0 = 120, 0 = never)
+    int fork_slots = 0;          // --fork-slots W: opt-in forked-prefix branch slots (1..63, 0 = off)
+    int fork_max_branch = 512;   // --fork-max-branch L: max suffix tokens per branch in compact Global KV
 };
 
 struct BackendStats {
@@ -158,6 +160,18 @@ public:
     }
     virtual bool restore_shared_checkpoint(int slot, int seq_len) {
         (void)slot; (void)seq_len;
+        return false;
+    }
+
+    // Opt-in forked-prefix scoring (--fork-slots W --fork-max-branch L):
+    // branch slots 1..W share prefix_slot's frozen Global KV [0, prefix_len) read-only,
+    // and seed their SWA-1024 rings + ShortConv histories from prefix_slot before each wave.
+    virtual bool supports_fork() const noexcept { return false; }
+    virtual int fork_slot_count() const noexcept { return 0; }
+    virtual int fork_max_branch_tokens() const noexcept { return 0; }
+    virtual bool seed_fork_slots(int prefix_slot, int prefix_len, int n_forks, std::string& err) {
+        (void)prefix_slot; (void)prefix_len; (void)n_forks;
+        err = "this backend does not support forked-prefix scoring";
         return false;
     }
 

@@ -483,6 +483,11 @@ struct StepBatch {
     // the exact full-vocabulary logits. A backend with an approximate screen (HIP R9700 FAST: Q4 unembed screen) uses the screen only
     // for greedy rows (temperature 0) and for drafting. Set by the serve loop; every other backend ignores it.
     bool sampled_rows = false;
+    // Opt-in forked-prefix Global KV read: when fork_prefix_len > 0, branch slots 1..W read
+    // Global KV [0, fork_prefix_len) from fork_prefix_slot (read-only) and store/read their
+    // own Global suffix [fork_prefix_len, ...) in compact per-branch buffers.
+    int fork_prefix_slot = -1;
+    int fork_prefix_len = 0;
 
     void clear() {
         n_tokens = 0;
@@ -494,6 +499,8 @@ struct StepBatch {
         img_embeds = nullptr;
         capture_taps = false;
         sampled_rows = false;
+        fork_prefix_slot = -1;
+        fork_prefix_len = 0;
     }
 
     void push(int32_t slot, int32_t position, int32_t tok, bool logits, int32_t img_idx = -1) {
