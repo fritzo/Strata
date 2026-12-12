@@ -166,12 +166,24 @@ public:
     // Opt-in forked-prefix scoring (--fork-slots W --fork-max-branch L):
     // branch slots 1..W share prefix_slot's frozen Global KV [0, prefix_len) read-only,
     // and seed their SWA-1024 rings + ShortConv histories from prefix_slot before each wave.
+    static constexpr int kMaxForkCheckpoints = 8;
     virtual bool supports_fork() const noexcept { return false; }
     virtual int fork_slot_count() const noexcept { return 0; }
     virtual int fork_max_branch_tokens() const noexcept { return 0; }
     virtual bool seed_fork_slots(int prefix_slot, int prefix_len, int n_forks, std::string& err) {
         (void)prefix_slot; (void)prefix_len; (void)n_forks;
         err = "this backend does not support forked-prefix scoring";
+        return false;
+    }
+    // Indexed fast-rewind checkpoint bank (id in 0..kMaxForkCheckpoints-1) for slot 0's
+    // fixed-size boundary state (SWA rings + ShortConv history). Valid only while slot 0's
+    // Global KV [0, seq_len) has not been overwritten.
+    virtual bool save_fork_checkpoint(int ckpt_id, int slot, int seq_len) {
+        (void)ckpt_id; (void)slot; (void)seq_len;
+        return false;
+    }
+    virtual bool restore_fork_checkpoint(int ckpt_id, int slot, int seq_len) {
+        (void)ckpt_id; (void)slot; (void)seq_len;
         return false;
     }
 

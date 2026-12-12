@@ -372,79 +372,24 @@ public:
 
     bool save_prompt_checkpoint(int slot, int seq_len) override {
         if (slot < 0 || slot >= (int)ckpts_.size() || seq_len <= 0 || seq_len > runner_.max_ctx) return false;
-        const auto& c = mod_.man.c;
-        const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
-        const size_t eb = runner_.kv_is_fp8 ? 1ul : 2ul;
-        PromptCkpt& ck = ckpts_[slot];
-        ck.valid = false;
-        runner_.snapshot_slot(slot, ck.sconv);
-        ck.swa_k.resize((size_t)c.n_visits);
-        ck.swa_v.resize((size_t)c.n_visits);
-        for (int v = 0; v < c.n_visits; ++v) {
-            if (!c.is_swa[c.phys_for_visit(v)]) { ck.swa_k[v].clear(); ck.swa_v[v].clear(); continue; }
-            const size_t stride = (size_t)runner_.visit_kv_stride[v];
-            const size_t nb = std::min<size_t>((size_t)seq_len, stride) * row * eb;
-            ck.swa_k[v].resize(nb);
-            ck.swa_v[v].resize(nb);
-            std::memcpy(ck.swa_k[v].data(), runner_.kv_k[v].as<uint8_t>() + (size_t)slot * stride * row * eb, nb);
-            std::memcpy(ck.swa_v[v].data(), runner_.kv_v[v].as<uint8_t>() + (size_t)slot * stride * row * eb, nb);
-        }
-        for (int l = 0; l < 3; ++l) { ck.dsp_k[l].clear(); ck.dsp_v[l].clear(); }
-        ck.frnn.clear();
-        if (runner_.use_dflash2) {
-            runner_.df2.save_slot_ring(slot, ck.df2_ring);
-        }
-        if (runner_.use_dspark) {
-            const size_t D = (size_t)c.hidden;
-            ck.frnn.assign(runner_.dsp_frnn_slot.as<float>() + (size_t)slot * D,
-                           runner_.dsp_frnn_slot.as<float>() + (size_t)(slot + 1) * D);
-            for (int l = 0; l < 3; ++l) {
-                if (!c.dspark_is_swa[l]) continue;
-                const size_t stride = (size_t)runner_.dsp_kv_stride[l];
-                const size_t n = std::min<size_t>((size_t)seq_len, stride) * row;
-                ck.dsp_k[l].resize(n);
-                ck.dsp_v[l].resize(n);
-                std::memcpy(ck.dsp_k[l].data(), runner_.dsp_ctx_k[l].as<uint16_t>() + (size_t)slot * stride * row, n * 2);
-                std::memcpy(ck.dsp_v[l].data(), runner_.dsp_ctx_v[l].as<uint16_t>() + (size_t)slot * stride * row, n * 2);
-            }
-        }
-        ck.seq_len = seq_len;
-        ck.valid = true;
-        return true;
+        return save_ckpt_into(slot, seq_len, ckpts_[slot]);
     }
 
     bool restore_prompt_checkpoint(int slot, int seq_len) override {
         if (slot < 0 || slot >= (int)ckpts_.size()) return false;
-        PromptCkpt& ck = ckpts_[slot];
-        if (!ck.valid || ck.seq_len != seq_len) return false;
-        const auto& c = mod_.man.c;
-        const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
-        const size_t eb = runner_.kv_is_fp8 ? 1ul : 2ul;
-        runner_.restore_slot(slot, ck.sconv);
-        for (int v = 0; v < c.n_visits; ++v) {
-            if (ck.swa_k[v].empty()) continue;
-            const size_t stride = (size_t)runner_.visit_kv_stride[v];
-            std::memcpy(runner_.kv_k[v].as<uint8_t>() + (size_t)slot * stride * row * eb, ck.swa_k[v].data(), ck.swa_k[v].size());
-            std::memcpy(runner_.kv_v[v].as<uint8_t>() + (size_t)slot * stride * row * eb, ck.swa_v[v].data(), ck.swa_v[v].size());
-        }
-        if (runner_.use_dflash2) {
-            runner_.df2.restore_slot_ring(slot, ck.df2_ring);
-        }
-        if (runner_.use_dspark && !ck.frnn.empty()) {
-            const size_t D = (size_t)c.hidden;
-            std::memcpy(runner_.dsp_frnn_slot.as<float>() + (size_t)slot * D, ck.frnn.data(), D * 4);
-            for (int l = 0; l < 3; ++l) {
-                if (ck.dsp_k[l].empty()) continue;
-                const size_t stride = (size_t)runner_.dsp_kv_stride[l];
-                std::memcpy(runner_.dsp_ctx_k[l].as<uint16_t>() + (size_t)slot * stride * row, ck.dsp_k[l].data(), ck.dsp_k[l].size() * 2);
-                std::memcpy(runner_.dsp_ctx_v[l].as<uint16_t>() + (size_t)slot * stride * row, ck.dsp_v[l].data(), ck.dsp_v[l].size() * 2);
-            }
-        }
-        snapshot_slot(slot);
-        if (last_ver_slot_ == slot) last_ver_slot_ = -1;
-        if (last_tree_slot_ == slot) last_tree_slot_ = -1;
-        slot_cooldown_[slot] = 0;
-        return true;
+        return restore_ckpt_from(slot, seq_len, ckpts_[slot]);
+    }
+
+    bool save_fork_checkpoint(int ckpt_id, int slot, int seq_len) override {
+        if (ckpt_id < 0 || ckpt_id >= kMaxForkCheckpoints) return false;
+        if (slot < 0 || slot >= (int)ckpts_.size() || seq_len <= 0 || seq_len > runner_.max_ctx) return false;
+        return save_ckpt_into(slot, seq_len, fork_ckpts_[ckpt_id]);
+    }
+
+    bool restore_fork_checkpoint(int ckpt_id, int slot, int seq_len) override {
+        if (ckpt_id < 0 || ckpt_id >= kMaxForkCheckpoints) return false;
+        if (slot < 0 || slot >= (int)ckpts_.size()) return false;
+        return restore_ckpt_from(slot, seq_len, fork_ckpts_[ckpt_id]);
     }
 
     bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) override {
@@ -1194,10 +1139,85 @@ private:
         std::vector<std::vector<uint8_t>> swa_k, swa_v;
         std::vector<uint16_t> dsp_k[3], dsp_v[3];
     };
+    bool save_ckpt_into(int slot, int seq_len, PromptCkpt& ck) {
+        const auto& c = mod_.man.c;
+        const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
+        const size_t eb = runner_.kv_is_fp8 ? 1ul : 2ul;
+        ck.valid = false;
+        runner_.snapshot_slot(slot, ck.sconv);
+        ck.swa_k.resize((size_t)c.n_visits);
+        ck.swa_v.resize((size_t)c.n_visits);
+        for (int v = 0; v < c.n_visits; ++v) {
+            if (!c.is_swa[c.phys_for_visit(v)]) { ck.swa_k[v].clear(); ck.swa_v[v].clear(); continue; }
+            const size_t stride = (size_t)runner_.visit_kv_stride[v];
+            const size_t nb = std::min<size_t>((size_t)seq_len, stride) * row * eb;
+            ck.swa_k[v].resize(nb);
+            ck.swa_v[v].resize(nb);
+            std::memcpy(ck.swa_k[v].data(), runner_.kv_k[v].as<uint8_t>() + (size_t)slot * stride * row * eb, nb);
+            std::memcpy(ck.swa_v[v].data(), runner_.kv_v[v].as<uint8_t>() + (size_t)slot * stride * row * eb, nb);
+        }
+        for (int l = 0; l < 3; ++l) { ck.dsp_k[l].clear(); ck.dsp_v[l].clear(); }
+        ck.frnn.clear();
+        if (runner_.use_dflash2) {
+            runner_.df2.save_slot_ring(slot, ck.df2_ring);
+        }
+        if (runner_.use_dspark) {
+            const size_t D = (size_t)c.hidden;
+            ck.frnn.assign(runner_.dsp_frnn_slot.as<float>() + (size_t)slot * D,
+                           runner_.dsp_frnn_slot.as<float>() + (size_t)(slot + 1) * D);
+            for (int l = 0; l < 3; ++l) {
+                if (!c.dspark_is_swa[l]) continue;
+                const size_t stride = (size_t)runner_.dsp_kv_stride[l];
+                const size_t n = std::min<size_t>((size_t)seq_len, stride) * row;
+                ck.dsp_k[l].resize(n);
+                ck.dsp_v[l].resize(n);
+                std::memcpy(ck.dsp_k[l].data(), runner_.dsp_ctx_k[l].as<uint16_t>() + (size_t)slot * stride * row, n * 2);
+                std::memcpy(ck.dsp_v[l].data(), runner_.dsp_ctx_v[l].as<uint16_t>() + (size_t)slot * stride * row, n * 2);
+            }
+        }
+        ck.seq_len = seq_len;
+        ck.valid = true;
+        return true;
+    }
+    bool restore_ckpt_from(int slot, int seq_len, const PromptCkpt& ck) {
+        if (!ck.valid || ck.seq_len != seq_len) return false;
+        const auto& c = mod_.man.c;
+        const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
+        const size_t eb = runner_.kv_is_fp8 ? 1ul : 2ul;
+        runner_.restore_slot(slot, ck.sconv);
+        for (int v = 0; v < c.n_visits; ++v) {
+            if (ck.swa_k[v].empty()) continue;
+            const size_t stride = (size_t)runner_.visit_kv_stride[v];
+            std::memcpy(runner_.kv_k[v].as<uint8_t>() + (size_t)slot * stride * row * eb, ck.swa_k[v].data(), ck.swa_k[v].size());
+            std::memcpy(runner_.kv_v[v].as<uint8_t>() + (size_t)slot * stride * row * eb, ck.swa_v[v].data(), ck.swa_v[v].size());
+        }
+        if (runner_.use_dflash2) {
+            runner_.df2.restore_slot_ring(slot, ck.df2_ring);
+        }
+        if (runner_.use_dspark && !ck.frnn.empty()) {
+            const size_t D = (size_t)c.hidden;
+            std::memcpy(runner_.dsp_frnn_slot.as<float>() + (size_t)slot * D, ck.frnn.data(), D * 4);
+            for (int l = 0; l < 3; ++l) {
+                if (ck.dsp_k[l].empty()) continue;
+                const size_t stride = (size_t)runner_.dsp_kv_stride[l];
+                std::memcpy(runner_.dsp_ctx_k[l].as<uint16_t>() + (size_t)slot * stride * row, ck.dsp_k[l].data(), ck.dsp_k[l].size() * 2);
+                std::memcpy(runner_.dsp_ctx_v[l].as<uint16_t>() + (size_t)slot * stride * row, ck.dsp_v[l].data(), ck.dsp_v[l].size() * 2);
+            }
+        }
+        snapshot_slot(slot);
+        if (last_ver_slot_ == slot) last_ver_slot_ = -1;
+        if (last_tree_slot_ == slot) last_tree_slot_ = -1;
+        slot_cooldown_[slot] = 0;
+        return true;
+    }
     void drop_ckpt(int slot) {
         if (slot >= 0 && slot < (int)ckpts_.size()) ckpts_[slot].valid = false;
+        if (slot == 0) {
+            for (auto& fk : fork_ckpts_) fk.valid = false;
+        }
     }
     std::vector<PromptCkpt> ckpts_;
+    PromptCkpt fork_ckpts_[kMaxForkCheckpoints];
     mtl::Context cx_;
     ink_metal::InkMetalModel mod_;
     ink_metal::InkMetalRunner runner_;

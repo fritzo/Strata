@@ -1043,8 +1043,52 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
     std::vector<int32_t> fork_prefix_ids;
     std::vector<float> fork_prefix_last_logits;
-    std::vector<int32_t> fork_ckpt_ids;
-    std::vector<float> fork_ckpt_last_logits;
+    std::vector<std::vector<int32_t>> fork_ckpt_ids(static_cast<size_t>(InkBackend::kMaxForkCheckpoints));
+    std::vector<std::vector<float>> fork_ckpt_last_logits(static_cast<size_t>(InkBackend::kMaxForkCheckpoints));
+    auto clear_all_fork_ckpts = [&]() {
+        for (int i = 0; i < InkBackend::kMaxForkCheckpoints; ++i) {
+            fork_ckpt_ids[static_cast<size_t>(i)].clear();
+            fork_ckpt_last_logits[static_cast<size_t>(i)].clear();
+        }
+    };
+    auto invalidate_fork_ckpts_after = [&](int valid_len) {
+        for (int i = 0; i < InkBackend::kMaxForkCheckpoints; ++i) {
+            if (static_cast<int>(fork_ckpt_ids[static_cast<size_t>(i)].size()) > valid_len) {
+                fork_ckpt_ids[static_cast<size_t>(i)].clear();
+                fork_ckpt_last_logits[static_cast<size_t>(i)].clear();
+            }
+        }
+    };
+    auto parse_fork_ckpt_id = [&](const std::string& line, size_t prefix_len_chars, int& out_id, std::string& err) -> bool {
+        out_id = 0;
+        if (line.size() <= prefix_len_chars) return true;
+        size_t p = prefix_len_chars;
+        while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+        if (p >= line.size()) return true;
+        char* end = nullptr;
+        long v = std::strtol(line.c_str() + p, &end, 10);
+        while (end && (*end == ' ' || *end == '\t')) ++end;
+        if (end == line.c_str() + p || (end && *end != '\0')) {
+            err = "bad checkpoint id";
+            return false;
+        }
+        if (v < 0 || v >= InkBackend::kMaxForkCheckpoints) {
+            err = "checkpoint id out of range 0.." + std::to_string(InkBackend::kMaxForkCheckpoints - 1);
+            return false;
+        }
+        out_id = static_cast<int>(v);
+        return true;
+    };
+    auto format_id_list = [](const std::vector<int32_t>& ids) -> std::string {
+        if (ids.empty()) return "-";
+        std::string out;
+        out.reserve(ids.size() * 7);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (i > 0) out.push_back(',');
+            out += std::to_string(ids[i]);
+        }
+        return out;
+    };
     auto fork_log_sum_exp = [](const float* lg, int v_sz) -> double {
         double mx = -1e30;
         for (int i = 0; i < v_sz; ++i) if ((double)lg[i] > mx) mx = (double)lg[i];
@@ -1126,8 +1170,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     if (s == 0) {
                         fork_prefix_ids.clear();
                         fork_prefix_last_logits.clear();
-                        fork_ckpt_ids.clear();
-                        fork_ckpt_last_logits.clear();
+                        clear_all_fork_ckpts();
                     }
                     backend.reset_slot(s);
                     reqs[s].cached_prefix.clear();
@@ -1146,7 +1189,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             }
             return true;
         }
-        if (line == "CHECKPOINT") {
+        if (line == "CHECKPOINT" || line.rfind("CHECKPOINT ", 0) == 0) {
             if (!backend.supports_fork()) {
                 proto("ERR CHECKPOINT: fork mode disabled (pass --fork-slots W)");
                 return true;
@@ -1154,21 +1197,27 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             for (const auto& rq : reqs) {
                 if (rq.active) { proto("ERR CHECKPOINT: active generation in progress"); return true; }
             }
+            int ckpt_id = 0;
+            std::string cerr;
+            if (!parse_fork_ckpt_id(line, 10, ckpt_id, cerr)) {
+                proto("ERR CHECKPOINT: %s", cerr.c_str());
+                return true;
+            }
             if (fork_prefix_ids.empty() || fork_prefix_last_logits.empty()) {
                 proto("ERR CHECKPOINT: no prefix loaded (call PREFIX first)");
                 return true;
             }
             const int plen = static_cast<int>(fork_prefix_ids.size());
-            if (!backend.save_prompt_checkpoint(0, plen)) {
-                proto("ERR CHECKPOINT: backend save_prompt_checkpoint failed");
+            if (!backend.save_fork_checkpoint(ckpt_id, 0, plen)) {
+                proto("ERR CHECKPOINT: backend save_fork_checkpoint failed");
                 return true;
             }
-            fork_ckpt_ids = fork_prefix_ids;
-            fork_ckpt_last_logits = fork_prefix_last_logits;
+            fork_ckpt_ids[static_cast<size_t>(ckpt_id)] = fork_prefix_ids;
+            fork_ckpt_last_logits[static_cast<size_t>(ckpt_id)] = fork_prefix_last_logits;
             proto("CKPTOK %d", plen);
             return true;
         }
-        if (line == "REWIND") {
+        if (line == "REWIND" || line.rfind("REWIND ", 0) == 0) {
             if (!backend.supports_fork()) {
                 proto("ERR REWIND: fork mode disabled (pass --fork-slots W)");
                 return true;
@@ -1176,21 +1225,130 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             for (const auto& rq : reqs) {
                 if (rq.active) { proto("ERR REWIND: active generation in progress"); return true; }
             }
-            if (fork_ckpt_ids.empty() || fork_ckpt_last_logits.empty()) {
-                proto("ERR REWIND: no checkpoint saved (call CHECKPOINT first)");
+            int ckpt_id = 0;
+            std::string cerr;
+            if (!parse_fork_ckpt_id(line, 6, ckpt_id, cerr)) {
+                proto("ERR REWIND: %s", cerr.c_str());
+                return true;
+            }
+            const auto& ck_ids = fork_ckpt_ids[static_cast<size_t>(ckpt_id)];
+            const auto& ck_lg = fork_ckpt_last_logits[static_cast<size_t>(ckpt_id)];
+            if (ck_ids.empty() || ck_lg.empty()) {
+                proto("ERR REWIND: no checkpoint saved at id %d (call CHECKPOINT %d first)", ckpt_id, ckpt_id);
                 return true;
             }
             const double t0 = now_s();
-            const int clen = static_cast<int>(fork_ckpt_ids.size());
-            if (!backend.restore_prompt_checkpoint(0, clen)) {
-                proto("ERR REWIND: backend restore_prompt_checkpoint failed");
+            const int clen = static_cast<int>(ck_ids.size());
+            if (!backend.restore_fork_checkpoint(ckpt_id, 0, clen)) {
+                proto("ERR REWIND: backend restore_fork_checkpoint failed");
                 return true;
             }
-            fork_prefix_ids = fork_ckpt_ids;
-            fork_prefix_last_logits = fork_ckpt_last_logits;
+            fork_prefix_ids = ck_ids;
+            fork_prefix_last_logits = ck_lg;
             reqs[0].cached_prefix = fork_prefix_ids;
             const double ms = (now_s() - t0) * 1000.0;
             proto("PREADY %d %d 0 %.2f", clen, clen, ms);
+            return true;
+        }
+        if (line.rfind("THINK ", 0) == 0) {
+            if (!backend.supports_fork()) {
+                proto("ERR THINK: fork mode disabled (pass --fork-slots W)");
+                return true;
+            }
+            for (const auto& rq : reqs) {
+                if (rq.active) { proto("ERR THINK: active generation in progress"); return true; }
+            }
+            if (fork_prefix_ids.empty() || fork_prefix_last_logits.empty()) {
+                proto("ERR THINK: no prefix loaded (call PREFIX first)");
+                return true;
+            }
+            std::vector<std::string> toks;
+            {
+                size_t i = 6;
+                while (i < line.size()) {
+                    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+                    size_t j = i;
+                    while (j < line.size() && line[j] != ' ' && line[j] != '\t') ++j;
+                    if (j > i) toks.push_back(line.substr(i, j - i));
+                    i = j;
+                }
+            }
+            if (toks.empty()) {
+                proto("ERR THINK: expected THINK <max_tokens> [stop=<id>] [temp=0] [seed=<u64>]");
+                return true;
+            }
+            char* end = nullptr;
+            long max_toks_l = std::strtol(toks[0].c_str(), &end, 10);
+            if (end == toks[0].c_str() || *end != '\0' || max_toks_l < 0) {
+                proto("ERR THINK: bad max_tokens '%s'", toks[0].c_str());
+                return true;
+            }
+            const int max_toks = static_cast<int>(max_toks_l);
+            int32_t stop_id = -1;
+            float temp = 0.0f;
+            uint64_t seed = 20261121ULL;
+            for (size_t k = 1; k < toks.size(); ++k) {
+                const size_t eq = toks[k].find('=');
+                if (eq == std::string::npos) {
+                    proto("ERR THINK: bad option '%s'", toks[k].c_str());
+                    return true;
+                }
+                const std::string key = toks[k].substr(0, eq);
+                const std::string val = toks[k].substr(eq + 1);
+                if (key == "stop") {
+                    char* se = nullptr;
+                    long sv = std::strtol(val.c_str(), &se, 10);
+                    if (se == val.c_str() || *se != '\0' || sv < 0 || sv >= V) {
+                        proto("ERR THINK: bad stop token '%s'", val.c_str());
+                        return true;
+                    }
+                    stop_id = static_cast<int32_t>(sv);
+                } else if (key == "temp") {
+                    temp = static_cast<float>(std::atof(val.c_str()));
+                } else if (key == "seed") {
+                    seed = std::strtoull(val.c_str(), nullptr, 10);
+                } else {
+                    proto("ERR THINK: unknown option '%s'", key.c_str());
+                    return true;
+                }
+            }
+            const double t0 = now_s();
+            const int old_n = static_cast<int>(fork_prefix_ids.size());
+            if (max_toks > 0) invalidate_fork_ckpts_after(old_n);
+            SampleOpts sopts;
+            sopts.temperature = (temp > 0.0f) ? temp : 0.0f;
+            sopts.top_k = 40;
+            sopts.top_p = 0.95f;
+            sopts.min_p = 0.0f;
+            std::mt19937_64 rng(seed);
+            std::vector<int32_t> emitted;
+            emitted.reserve(static_cast<size_t>(max_toks));
+            StepBatch tb;
+            for (int step = 0; step < max_toks; ++step) {
+                const int cur_pos = static_cast<int>(fork_prefix_ids.size());
+                if (cur_pos + 1 >= eff_max_ctx) break;
+                const int32_t next_tok = sample_logits(fork_prefix_last_logits.data(), V, sopts, fork_prefix_ids, rng);
+                tb.clear();
+                tb.push(0, cur_pos, next_tok, true);
+                std::string ferr;
+                if (!backend.forward_batch(tb, fork_prefix_last_logits.data(), nullptr, ferr)) {
+                    fork_prefix_ids.clear();
+                    fork_prefix_last_logits.clear();
+                    clear_all_fork_ckpts();
+                    proto("ERR THINK: %s", ferr.c_str());
+                    return true;
+                }
+                emitted.push_back(next_tok);
+                fork_prefix_ids.push_back(next_tok);
+                if ((stop_id >= 0 && next_tok == stop_id) || is_stop_tok(next_tok)) {
+                    break;
+                }
+            }
+            reqs[0].cached_prefix = fork_prefix_ids;
+            const double ms = (now_s() - t0) * 1000.0;
+            const std::string tt = format_id_list(emitted);
+            proto("TT %s", tt.c_str());
+            proto("PREADY %d %d %zu %.2f", static_cast<int>(fork_prefix_ids.size()), old_n, emitted.size(), ms);
             return true;
         }
         if (line.rfind("PREFIX ", 0) == 0) {
@@ -1225,15 +1383,27 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 }
                 if (is_ext) reuse = old_n;
             }
-            const int ckpt_n = static_cast<int>(fork_ckpt_ids.size());
-            if (reuse == 0 && ckpt_n > 0 && new_n >= ckpt_n && !fork_ckpt_last_logits.empty()) {
-                bool matches_ckpt = true;
-                for (int i = 0; i < ckpt_n; ++i) {
-                    if (fork_ckpt_ids[static_cast<size_t>(i)] != pids[static_cast<size_t>(i)]) { matches_ckpt = false; break; }
+            if (reuse == 0) {
+                int best_id = -1;
+                int best_len = 0;
+                for (int cid = 0; cid < InkBackend::kMaxForkCheckpoints; ++cid) {
+                    const auto& ck_ids = fork_ckpt_ids[static_cast<size_t>(cid)];
+                    const auto& ck_lg = fork_ckpt_last_logits[static_cast<size_t>(cid)];
+                    const int ck_n = static_cast<int>(ck_ids.size());
+                    if (ck_n > best_len && ck_n <= new_n && !ck_lg.empty()) {
+                        bool matches_ckpt = true;
+                        for (int i = 0; i < ck_n; ++i) {
+                            if (ck_ids[static_cast<size_t>(i)] != pids[static_cast<size_t>(i)]) { matches_ckpt = false; break; }
+                        }
+                        if (matches_ckpt) {
+                            best_id = cid;
+                            best_len = ck_n;
+                        }
+                    }
                 }
-                if (matches_ckpt && backend.restore_prompt_checkpoint(0, ckpt_n)) {
-                    reuse = ckpt_n;
-                    fork_prefix_last_logits = fork_ckpt_last_logits;
+                if (best_id >= 0 && backend.restore_fork_checkpoint(best_id, 0, best_len)) {
+                    reuse = best_len;
+                    fork_prefix_last_logits = fork_ckpt_last_logits[static_cast<size_t>(best_id)];
                 }
             }
             if (reuse == 0) {
@@ -1245,15 +1415,16 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 reqs[0].ckpt_pics.clear();
                 fork_prefix_ids.clear();
                 fork_prefix_last_logits.clear();
-                fork_ckpt_ids.clear();
-                fork_ckpt_last_logits.clear();
+                clear_all_fork_ckpts();
             }
             const int to_read = new_n - reuse;
             if (to_read > 0) {
+                invalidate_fork_ckpts_after(reuse);
                 std::string ferr;
                 if (!fork_prefill_slot0(pids, reuse, ferr)) {
                     fork_prefix_ids.clear();
                     fork_prefix_last_logits.clear();
+                    clear_all_fork_ckpts();
                     proto("ERR PREFIX: %s", ferr.c_str());
                     return true;
                 }
@@ -1295,6 +1466,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 reqs[0].shared_prefix.clear();
                 reqs[0].cached_pics.clear();
                 reqs[0].ckpt_pics.clear();
+                clear_all_fork_ckpts();
+            } else {
+                invalidate_fork_ckpts_after(old_n);
             }
             std::vector<int32_t> full_ids = fork_prefix_ids;
             full_ids.insert(full_ids.end(), dids.begin(), dids.end());
@@ -1302,6 +1476,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             if (!fork_prefill_slot0(full_ids, old_n, ferr)) {
                 fork_prefix_ids.clear();
                 fork_prefix_last_logits.clear();
+                clear_all_fork_ckpts();
                 proto("ERR APPEND: %s", ferr.c_str());
                 return true;
             }
@@ -1326,7 +1501,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             const double t0 = now_s();
             bool logprob_mode = false;
             bool want_branch_lp = false;
+            bool emit_think = false;
+            int think_tokens = 0;
+            int32_t stop_id = -1;
+            float temp = 0.0f;
+            uint64_t seed = 20261121ULL;
             std::vector<int32_t> targets;
+            std::vector<int32_t> query_ids;
             size_t pos = 7;
             const size_t nline = line.size();
             while (pos < nline) {
@@ -1346,11 +1527,41 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     else { proto("ERR FSCORE: unknown mode '%s' (expected logit|logprob)", v.c_str()); return true; }
                 } else if (k == "branch_lp") {
                     want_branch_lp = (v == "1" || v == "true");
+                } else if (k == "emit_think") {
+                    emit_think = (v == "1" || v == "true");
+                } else if (k == "think_tokens") {
+                    char* te = nullptr;
+                    long tv = std::strtol(v.c_str(), &te, 10);
+                    if (te == v.c_str() || *te != '\0' || tv < 0) {
+                        proto("ERR FSCORE: invalid think_tokens '%s'", v.c_str());
+                        return true;
+                    }
+                    think_tokens = static_cast<int>(tv);
+                } else if (k == "stop") {
+                    char* se = nullptr;
+                    long sv = std::strtol(v.c_str(), &se, 10);
+                    if (se == v.c_str() || *se != '\0' || sv < 0 || sv >= V) {
+                        proto("ERR FSCORE: invalid stop token '%s'", v.c_str());
+                        return true;
+                    }
+                    stop_id = static_cast<int32_t>(sv);
+                } else if (k == "temp") {
+                    temp = static_cast<float>(std::atof(v.c_str()));
+                } else if (k == "seed") {
+                    seed = std::strtoull(v.c_str(), nullptr, 10);
                 } else if (k == "targets") {
                     std::string terr;
                     if (!parse_id_list(v, targets, terr)) {
                         proto("ERR FSCORE: invalid targets: %s", terr.c_str());
                         return true;
+                    }
+                } else if (k == "query") {
+                    if (!v.empty() && v != "-") {
+                        std::string qerr;
+                        if (!parse_id_list(v, query_ids, qerr)) {
+                            proto("ERR FSCORE: invalid query: %s", qerr.c_str());
+                            return true;
+                        }
                     }
                 } else {
                     proto("ERR FSCORE: unknown option '%s'", k.c_str());
@@ -1361,6 +1572,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             for (int32_t t : targets) {
                 if (t < 0 || t >= V) { proto("ERR FSCORE: target token %d out of range 0..%d", t, V - 1); return true; }
             }
+            for (int32_t t : query_ids) {
+                if (t < 0 || t >= V) { proto("ERR FSCORE: query token %d out of range 0..%d", t, V - 1); return true; }
+            }
             if (targets.empty() && !want_branch_lp) {
                 proto("ERR FSCORE: specify targets=<ids> or branch_lp=1");
                 return true;
@@ -1369,6 +1583,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             std::vector<std::vector<int32_t>> branches;
             const int prefix_len = static_cast<int>(fork_prefix_ids.size());
             const int max_br = backend.fork_max_branch_tokens();
+            const int extra_per_br = think_tokens + ((think_tokens > 0 && stop_id >= 0) ? 1 : 0) + static_cast<int>(query_ids.size());
             int total_br_toks = 0;
             {
                 const std::string rest = (pos < nline) ? line.substr(pos) : std::string();
@@ -1387,17 +1602,18 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                             proto("ERR FSCORE: invalid branch %zu: %s", branches.size(), berr.c_str());
                             return true;
                         }
-                        if (static_cast<int>(bids.size()) > max_br) {
-                            proto("ERR FSCORE: branch %zu length %zu exceeds fork_max_branch %d", branches.size(), bids.size(), max_br);
-                            return true;
-                        }
-                        if (prefix_len + static_cast<int>(bids.size()) > eff_max_ctx) {
-                            proto("ERR FSCORE: branch %zu exceeds max_ctx %d", branches.size(), eff_max_ctx);
-                            return true;
-                        }
                         for (int32_t t : bids) {
                             if (t < 0 || t >= V) { proto("ERR FSCORE: branch token %d out of range 0..%d", t, V - 1); return true; }
                         }
+                    }
+                    const int worst_len = static_cast<int>(bids.size()) + extra_per_br;
+                    if (worst_len > max_br) {
+                        proto("ERR FSCORE: branch %zu worst-case length %d exceeds fork_max_branch %d", branches.size(), worst_len, max_br);
+                        return true;
+                    }
+                    if (prefix_len + worst_len > eff_max_ctx) {
+                        proto("ERR FSCORE: branch %zu exceeds max_ctx %d", branches.size(), eff_max_ctx);
+                        return true;
                     }
                     total_br_toks += static_cast<int>(bids.size());
                     branches.push_back(std::move(bids));
@@ -1408,85 +1624,249 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             const int n_branches = static_cast<int>(branches.size());
             std::vector<std::vector<float>> scores(static_cast<size_t>(n_branches));
             std::vector<double> branch_lps(static_cast<size_t>(n_branches), 0.0);
+            std::vector<std::vector<int32_t>> thoughts(static_cast<size_t>(n_branches));
+            int total_think_toks = 0;
             const double prefix_lse = (logprob_mode || want_branch_lp)
                 ? fork_log_sum_exp(fork_prefix_last_logits.data(), V) : 0.0;
 
-            // Collect non-empty branches for GPU waves; score empty branches directly from prefix_last_logits
-            std::vector<int> nonempty;
-            nonempty.reserve(static_cast<size_t>(n_branches));
-            for (int bi = 0; bi < n_branches; ++bi) {
-                if (branches[static_cast<size_t>(bi)].empty()) {
-                    scores[static_cast<size_t>(bi)].resize(targets.size());
-                    for (size_t j = 0; j < targets.size(); ++j) {
-                        const float lg = fork_prefix_last_logits[static_cast<size_t>(targets[j])];
-                        scores[static_cast<size_t>(bi)][j] = logprob_mode ? static_cast<float>((double)lg - prefix_lse) : lg;
-                    }
-                    branch_lps[static_cast<size_t>(bi)] = 0.0;
-                } else {
-                    nonempty.push_back(bi);
-                }
-            }
-
             const int W = backend.fork_slot_count();
-            StepBatch fbatch;
-            std::vector<float> wave_logits;
-            for (size_t w0 = 0; w0 < nonempty.size(); w0 += static_cast<size_t>(W)) {
-                const int n_wave = static_cast<int>(std::min<size_t>(static_cast<size_t>(W), nonempty.size() - w0));
-                std::string ferr;
-                if (!backend.seed_fork_slots(0, prefix_len, n_wave, ferr)) {
-                    proto("ERR FSCORE: seed_fork_slots: %s", ferr.c_str());
-                    return true;
+            if (think_tokens == 0 && query_ids.empty()) {
+                // Fast prefill-only path (unchanged when think_tokens=0 and no query suffix).
+                std::vector<int> nonempty;
+                nonempty.reserve(static_cast<size_t>(n_branches));
+                for (int bi = 0; bi < n_branches; ++bi) {
+                    if (branches[static_cast<size_t>(bi)].empty()) {
+                        scores[static_cast<size_t>(bi)].resize(targets.size());
+                        for (size_t j = 0; j < targets.size(); ++j) {
+                            const float lg = fork_prefix_last_logits[static_cast<size_t>(targets[j])];
+                            scores[static_cast<size_t>(bi)][j] = logprob_mode ? static_cast<float>((double)lg - prefix_lse) : lg;
+                        }
+                        branch_lps[static_cast<size_t>(bi)] = 0.0;
+                    } else {
+                        nonempty.push_back(bi);
+                    }
                 }
-                fbatch.clear();
-                fbatch.fork_prefix_slot = 0;
-                fbatch.fork_prefix_len = prefix_len;
-                std::vector<int> br_first_row(static_cast<size_t>(n_wave), 0);
-                std::vector<int> br_last_row(static_cast<size_t>(n_wave), 0);
-                int row_cursor = 0;
-                for (int wi = 0; wi < n_wave; ++wi) {
-                    const int bi = nonempty[w0 + static_cast<size_t>(wi)];
-                    const auto& br = branches[static_cast<size_t>(bi)];
-                    const int slot = wi + 1;
-                    br_first_row[static_cast<size_t>(wi)] = row_cursor;
-                    for (size_t j = 0; j < br.size(); ++j) {
-                        const bool is_last = (j + 1 == br.size());
-                        const bool wl = want_branch_lp || is_last;
-                        fbatch.push(slot, prefix_len + static_cast<int>(j), br[j], wl);
-                        if (wl) {
-                            if (is_last) br_last_row[static_cast<size_t>(wi)] = row_cursor;
-                            ++row_cursor;
+
+                StepBatch fbatch;
+                std::vector<float> wave_logits;
+                for (size_t w0 = 0; w0 < nonempty.size(); w0 += static_cast<size_t>(W)) {
+                    const int n_wave = static_cast<int>(std::min<size_t>(static_cast<size_t>(W), nonempty.size() - w0));
+                    std::string ferr;
+                    if (!backend.seed_fork_slots(0, prefix_len, n_wave, ferr)) {
+                        proto("ERR FSCORE: seed_fork_slots: %s", ferr.c_str());
+                        return true;
+                    }
+                    fbatch.clear();
+                    fbatch.fork_prefix_slot = 0;
+                    fbatch.fork_prefix_len = prefix_len;
+                    std::vector<int> br_first_row(static_cast<size_t>(n_wave), 0);
+                    std::vector<int> br_last_row(static_cast<size_t>(n_wave), 0);
+                    int row_cursor = 0;
+                    for (int wi = 0; wi < n_wave; ++wi) {
+                        const int bi = nonempty[w0 + static_cast<size_t>(wi)];
+                        const auto& br = branches[static_cast<size_t>(bi)];
+                        const int slot = wi + 1;
+                        br_first_row[static_cast<size_t>(wi)] = row_cursor;
+                        for (size_t j = 0; j < br.size(); ++j) {
+                            const bool is_last = (j + 1 == br.size());
+                            const bool wl = want_branch_lp || is_last;
+                            fbatch.push(slot, prefix_len + static_cast<int>(j), br[j], wl);
+                            if (wl) {
+                                if (is_last) br_last_row[static_cast<size_t>(wi)] = row_cursor;
+                                ++row_cursor;
+                            }
+                        }
+                    }
+                    wave_logits.resize(static_cast<size_t>(row_cursor) * static_cast<size_t>(V));
+                    if (!backend.forward_batch(fbatch, wave_logits.data(), nullptr, ferr)) {
+                        proto("ERR FSCORE: forward_batch: %s", ferr.c_str());
+                        return true;
+                    }
+                    for (int wi = 0; wi < n_wave; ++wi) {
+                        const int bi = nonempty[w0 + static_cast<size_t>(wi)];
+                        const auto& br = branches[static_cast<size_t>(bi)];
+                        const float* last_lg = wave_logits.data() + static_cast<size_t>(br_last_row[static_cast<size_t>(wi)]) * static_cast<size_t>(V);
+                        const double last_lse = logprob_mode ? fork_log_sum_exp(last_lg, V) : 0.0;
+                        scores[static_cast<size_t>(bi)].resize(targets.size());
+                        for (size_t j = 0; j < targets.size(); ++j) {
+                            const float lg = last_lg[static_cast<size_t>(targets[j])];
+                            scores[static_cast<size_t>(bi)][j] = logprob_mode ? static_cast<float>((double)lg - last_lse) : lg;
+                        }
+                        if (want_branch_lp) {
+                            double blp = (double)fork_prefix_last_logits[static_cast<size_t>(br[0])] - prefix_lse;
+                            const int r0 = br_first_row[static_cast<size_t>(wi)];
+                            for (size_t j = 0; j + 1 < br.size(); ++j) {
+                                const float* rlg = wave_logits.data() + static_cast<size_t>(r0 + static_cast<int>(j)) * static_cast<size_t>(V);
+                                const double rlse = fork_log_sum_exp(rlg, V);
+                                blp += (double)rlg[static_cast<size_t>(br[j + 1])] - rlse;
+                            }
+                            branch_lps[static_cast<size_t>(bi)] = blp;
                         }
                     }
                 }
-                wave_logits.resize(static_cast<size_t>(row_cursor) * static_cast<size_t>(V));
-                if (!backend.forward_batch(fbatch, wave_logits.data(), nullptr, ferr)) {
-                    proto("ERR FSCORE: forward_batch: %s", ferr.c_str());
-                    return true;
-                }
-                for (int wi = 0; wi < n_wave; ++wi) {
-                    const int bi = nonempty[w0 + static_cast<size_t>(wi)];
-                    const auto& br = branches[static_cast<size_t>(bi)];
-                    const float* last_lg = wave_logits.data() + static_cast<size_t>(br_last_row[static_cast<size_t>(wi)]) * static_cast<size_t>(V);
-                    const double last_lse = logprob_mode ? fork_log_sum_exp(last_lg, V) : 0.0;
-                    scores[static_cast<size_t>(bi)].resize(targets.size());
-                    for (size_t j = 0; j < targets.size(); ++j) {
-                        const float lg = last_lg[static_cast<size_t>(targets[j])];
-                        scores[static_cast<size_t>(bi)][j] = logprob_mode ? static_cast<float>((double)lg - last_lse) : lg;
+            } else {
+                // Bounded forked thinking and/or shared verdict query suffix path.
+                SampleOpts sopts;
+                sopts.temperature = (temp > 0.0f) ? temp : 0.0f;
+                sopts.top_k = 40;
+                sopts.top_p = 0.95f;
+                sopts.min_p = 0.0f;
+                const std::vector<int32_t> empty_hist;
+                StepBatch fbatch;
+                std::vector<float> wave_logits;
+                for (int w0 = 0; w0 < n_branches; w0 += W) {
+                    const int n_wave = std::min(W, n_branches - w0);
+                    std::string ferr;
+                    if (!backend.seed_fork_slots(0, prefix_len, n_wave, ferr)) {
+                        proto("ERR FSCORE: seed_fork_slots: %s", ferr.c_str());
+                        return true;
                     }
-                    if (want_branch_lp) {
-                        double blp = (double)fork_prefix_last_logits[static_cast<size_t>(br[0])] - prefix_lse;
-                        const int r0 = br_first_row[static_cast<size_t>(wi)];
-                        for (size_t j = 0; j + 1 < br.size(); ++j) {
-                            const float* rlg = wave_logits.data() + static_cast<size_t>(r0 + static_cast<int>(j)) * static_cast<size_t>(V);
-                            const double rlse = fork_log_sum_exp(rlg, V);
-                            blp += (double)rlg[static_cast<size_t>(br[j + 1])] - rlse;
+                    std::vector<int> cur_len(static_cast<size_t>(n_wave), 0);
+                    std::vector<std::vector<float>> last_lg(static_cast<size_t>(n_wave), fork_prefix_last_logits);
+                    std::vector<bool> active(static_cast<size_t>(n_wave), think_tokens > 0);
+                    std::vector<bool> stopped(static_cast<size_t>(n_wave), false);
+                    std::vector<std::mt19937_64> rngs(static_cast<size_t>(n_wave));
+                    for (int wi = 0; wi < n_wave; ++wi) {
+                        rngs[static_cast<size_t>(wi)].seed(seed + static_cast<uint64_t>(w0 + wi));
+                    }
+
+                    // 1. Prefill non-empty branch tokens into wave slots 1..n_wave.
+                    fbatch.clear();
+                    fbatch.fork_prefix_slot = 0;
+                    fbatch.fork_prefix_len = prefix_len;
+                    std::vector<int> br_first_row(static_cast<size_t>(n_wave), -1);
+                    std::vector<int> br_last_row(static_cast<size_t>(n_wave), -1);
+                    int row_cursor = 0;
+                    for (int wi = 0; wi < n_wave; ++wi) {
+                        const int bi = w0 + wi;
+                        const auto& br = branches[static_cast<size_t>(bi)];
+                        if (br.empty()) continue;
+                        const int slot = wi + 1;
+                        br_first_row[static_cast<size_t>(wi)] = row_cursor;
+                        for (size_t j = 0; j < br.size(); ++j) {
+                            const bool is_last = (j + 1 == br.size());
+                            const bool wl = want_branch_lp || is_last;
+                            fbatch.push(slot, prefix_len + static_cast<int>(j), br[j], wl);
+                            if (wl) {
+                                if (is_last) br_last_row[static_cast<size_t>(wi)] = row_cursor;
+                                ++row_cursor;
+                            }
                         }
-                        branch_lps[static_cast<size_t>(bi)] = blp;
+                        cur_len[static_cast<size_t>(wi)] = static_cast<int>(br.size());
+                    }
+                    if (fbatch.n_tokens > 0) {
+                        wave_logits.resize(static_cast<size_t>(row_cursor) * static_cast<size_t>(V));
+                        if (!backend.forward_batch(fbatch, wave_logits.data(), nullptr, ferr)) {
+                            proto("ERR FSCORE: forward_batch (branch prefill): %s", ferr.c_str());
+                            return true;
+                        }
+                        for (int wi = 0; wi < n_wave; ++wi) {
+                            const int bi = w0 + wi;
+                            const auto& br = branches[static_cast<size_t>(bi)];
+                            if (br.empty()) continue;
+                            const float* row = wave_logits.data() + static_cast<size_t>(br_last_row[static_cast<size_t>(wi)]) * static_cast<size_t>(V);
+                            last_lg[static_cast<size_t>(wi)].assign(row, row + V);
+                            if (want_branch_lp) {
+                                double blp = (double)fork_prefix_last_logits[static_cast<size_t>(br[0])] - prefix_lse;
+                                const int r0 = br_first_row[static_cast<size_t>(wi)];
+                                for (size_t j = 0; j + 1 < br.size(); ++j) {
+                                    const float* rlg = wave_logits.data() + static_cast<size_t>(r0 + static_cast<int>(j)) * static_cast<size_t>(V);
+                                    const double rlse = fork_log_sum_exp(rlg, V);
+                                    blp += (double)rlg[static_cast<size_t>(br[j + 1])] - rlse;
+                                }
+                                branch_lps[static_cast<size_t>(bi)] = blp;
+                            }
+                        }
+                    }
+
+                    // 2. Batched single-token thinking decode across still-active wave slots.
+                    std::vector<int> active_wi;
+                    active_wi.reserve(static_cast<size_t>(n_wave));
+                    for (int step = 0; step < think_tokens; ++step) {
+                        active_wi.clear();
+                        fbatch.clear();
+                        fbatch.fork_prefix_slot = 0;
+                        fbatch.fork_prefix_len = prefix_len;
+                        for (int wi = 0; wi < n_wave; ++wi) {
+                            if (!active[static_cast<size_t>(wi)]) continue;
+                            const int bi = w0 + wi;
+                            const int32_t next_tok = sample_logits(
+                                last_lg[static_cast<size_t>(wi)].data(), V, sopts, empty_hist, rngs[static_cast<size_t>(wi)]);
+                            thoughts[static_cast<size_t>(bi)].push_back(next_tok);
+                            ++total_think_toks;
+                            fbatch.push(wi + 1, prefix_len + cur_len[static_cast<size_t>(wi)], next_tok, true);
+                            cur_len[static_cast<size_t>(wi)] += 1;
+                            active_wi.push_back(wi);
+                            if ((stop_id >= 0 && next_tok == stop_id) || is_stop_tok(next_tok)) {
+                                active[static_cast<size_t>(wi)] = false;
+                                stopped[static_cast<size_t>(wi)] = true;
+                            }
+                        }
+                        if (active_wi.empty()) break;
+                        wave_logits.resize(active_wi.size() * static_cast<size_t>(V));
+                        if (!backend.forward_batch(fbatch, wave_logits.data(), nullptr, ferr)) {
+                            proto("ERR FSCORE: forward_batch (think step %d): %s", step, ferr.c_str());
+                            return true;
+                        }
+                        for (size_t k = 0; k < active_wi.size(); ++k) {
+                            const int wi = active_wi[k];
+                            const float* row = wave_logits.data() + k * static_cast<size_t>(V);
+                            last_lg[static_cast<size_t>(wi)].assign(row, row + V);
+                        }
+                    }
+
+                    // 3. Finalization suffix: inject stop token if budget exhausted without stop, then prefill query.
+                    fbatch.clear();
+                    fbatch.fork_prefix_slot = 0;
+                    fbatch.fork_prefix_len = prefix_len;
+                    std::vector<int> q_row(static_cast<size_t>(n_wave), -1);
+                    int q_cursor = 0;
+                    for (int wi = 0; wi < n_wave; ++wi) {
+                        std::vector<int32_t> fin;
+                        if (think_tokens > 0 && stop_id >= 0 && !stopped[static_cast<size_t>(wi)]) {
+                            fin.push_back(stop_id);
+                        }
+                        fin.insert(fin.end(), query_ids.begin(), query_ids.end());
+                        for (size_t j = 0; j < fin.size(); ++j) {
+                            const bool is_last = (j + 1 == fin.size());
+                            fbatch.push(wi + 1, prefix_len + cur_len[static_cast<size_t>(wi)], fin[j], is_last);
+                            cur_len[static_cast<size_t>(wi)] += 1;
+                            if (is_last) q_row[static_cast<size_t>(wi)] = q_cursor++;
+                        }
+                    }
+                    if (fbatch.n_tokens > 0) {
+                        wave_logits.resize(static_cast<size_t>(q_cursor) * static_cast<size_t>(V));
+                        if (!backend.forward_batch(fbatch, wave_logits.data(), nullptr, ferr)) {
+                            proto("ERR FSCORE: forward_batch (query): %s", ferr.c_str());
+                            return true;
+                        }
+                        for (int wi = 0; wi < n_wave; ++wi) {
+                            if (q_row[static_cast<size_t>(wi)] >= 0) {
+                                const float* row = wave_logits.data() + static_cast<size_t>(q_row[static_cast<size_t>(wi)]) * static_cast<size_t>(V);
+                                last_lg[static_cast<size_t>(wi)].assign(row, row + V);
+                            }
+                        }
+                    }
+
+                    // 4. Score targets from each branch's final logits.
+                    for (int wi = 0; wi < n_wave; ++wi) {
+                        const int bi = w0 + wi;
+                        const float* lg_row = last_lg[static_cast<size_t>(wi)].data();
+                        const double last_lse = logprob_mode ? fork_log_sum_exp(lg_row, V) : 0.0;
+                        scores[static_cast<size_t>(bi)].resize(targets.size());
+                        for (size_t j = 0; j < targets.size(); ++j) {
+                            const float lg = lg_row[static_cast<size_t>(targets[j])];
+                            scores[static_cast<size_t>(bi)][j] = logprob_mode ? static_cast<float>((double)lg - last_lse) : lg;
+                        }
                     }
                 }
             }
 
             for (int bi = 0; bi < n_branches; ++bi) {
+                if (emit_think) {
+                    const std::string ft = format_id_list(thoughts[static_cast<size_t>(bi)]);
+                    proto("FT %d %s", bi, ft.c_str());
+                }
                 if (!targets.empty()) {
                     std::string out = "FS " + std::to_string(bi);
                     char buf[32];
@@ -1501,7 +1881,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 }
             }
             const double ms = (now_s() - t0) * 1000.0;
-            proto("FDONE %d %d %.2f", n_branches, total_br_toks, ms);
+            if (think_tokens > 0) {
+                proto("FDONE %d %d %d %.2f", n_branches, total_br_toks, total_think_toks, ms);
+            } else {
+                proto("FDONE %d %d %.2f", n_branches, total_br_toks, ms);
+            }
             return true;
         }
         if (line.rfind("GEN ", 0) == 0 || line.rfind("BGEN ", 0) == 0 || line.rfind("GENERATE ", 0) == 0) {
@@ -1514,8 +1898,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             if (pg.slot == 0) {
                 fork_prefix_ids.clear();
                 fork_prefix_last_logits.clear();
-                fork_ckpt_ids.clear();
-                fork_ckpt_last_logits.clear();
+                clear_all_fork_ckpts();
             }
             if (pg.cmd == "GENERATE") {
                 int free_s = -1;
@@ -1541,8 +1924,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             if (pg.slot == 0) {
                 fork_prefix_ids.clear();
                 fork_prefix_last_logits.clear();
-                fork_ckpt_ids.clear();
-                fork_ckpt_last_logits.clear();
+                clear_all_fork_ckpts();
             }
             if (pg.cmd == "GENERATE") {
                 req_id_to_slot[pg.req_id] = pg.slot;
