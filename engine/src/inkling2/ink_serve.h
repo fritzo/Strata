@@ -1043,6 +1043,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
     std::vector<int32_t> fork_prefix_ids;
     std::vector<float> fork_prefix_last_logits;
+    std::vector<int32_t> fork_ckpt_ids;
+    std::vector<float> fork_ckpt_last_logits;
     auto fork_log_sum_exp = [](const float* lg, int v_sz) -> double {
         double mx = -1e30;
         for (int i = 0; i < v_sz; ++i) if ((double)lg[i] > mx) mx = (double)lg[i];
@@ -1121,7 +1123,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 std::vector<int32_t> cids;
                 std::string cerr;
                 if (s >= 0 && s < P && !reqs[s].active && parse_id_list(line.substr(sp + 1), cids, cerr)) {
-                    if (s == 0) { fork_prefix_ids.clear(); fork_prefix_last_logits.clear(); }
+                    if (s == 0) {
+                        fork_prefix_ids.clear();
+                        fork_prefix_last_logits.clear();
+                        fork_ckpt_ids.clear();
+                        fork_ckpt_last_logits.clear();
+                    }
                     backend.reset_slot(s);
                     reqs[s].cached_prefix.clear();
                     reqs[s].prompt_ckpt_prefix.clear();
@@ -1137,6 +1144,53 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     proto("BCOK %d %zu", s, cids.size());
                 }
             }
+            return true;
+        }
+        if (line == "CHECKPOINT") {
+            if (!backend.supports_fork()) {
+                proto("ERR CHECKPOINT: fork mode disabled (pass --fork-slots W)");
+                return true;
+            }
+            for (const auto& rq : reqs) {
+                if (rq.active) { proto("ERR CHECKPOINT: active generation in progress"); return true; }
+            }
+            if (fork_prefix_ids.empty() || fork_prefix_last_logits.empty()) {
+                proto("ERR CHECKPOINT: no prefix loaded (call PREFIX first)");
+                return true;
+            }
+            const int plen = static_cast<int>(fork_prefix_ids.size());
+            if (!backend.save_prompt_checkpoint(0, plen)) {
+                proto("ERR CHECKPOINT: backend save_prompt_checkpoint failed");
+                return true;
+            }
+            fork_ckpt_ids = fork_prefix_ids;
+            fork_ckpt_last_logits = fork_prefix_last_logits;
+            proto("CKPTOK %d", plen);
+            return true;
+        }
+        if (line == "REWIND") {
+            if (!backend.supports_fork()) {
+                proto("ERR REWIND: fork mode disabled (pass --fork-slots W)");
+                return true;
+            }
+            for (const auto& rq : reqs) {
+                if (rq.active) { proto("ERR REWIND: active generation in progress"); return true; }
+            }
+            if (fork_ckpt_ids.empty() || fork_ckpt_last_logits.empty()) {
+                proto("ERR REWIND: no checkpoint saved (call CHECKPOINT first)");
+                return true;
+            }
+            const double t0 = now_s();
+            const int clen = static_cast<int>(fork_ckpt_ids.size());
+            if (!backend.restore_prompt_checkpoint(0, clen)) {
+                proto("ERR REWIND: backend restore_prompt_checkpoint failed");
+                return true;
+            }
+            fork_prefix_ids = fork_ckpt_ids;
+            fork_prefix_last_logits = fork_ckpt_last_logits;
+            reqs[0].cached_prefix = fork_prefix_ids;
+            const double ms = (now_s() - t0) * 1000.0;
+            proto("PREADY %d %d 0 %.2f", clen, clen, ms);
             return true;
         }
         if (line.rfind("PREFIX ", 0) == 0) {
@@ -1171,6 +1225,17 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 }
                 if (is_ext) reuse = old_n;
             }
+            const int ckpt_n = static_cast<int>(fork_ckpt_ids.size());
+            if (reuse == 0 && ckpt_n > 0 && new_n >= ckpt_n && !fork_ckpt_last_logits.empty()) {
+                bool matches_ckpt = true;
+                for (int i = 0; i < ckpt_n; ++i) {
+                    if (fork_ckpt_ids[static_cast<size_t>(i)] != pids[static_cast<size_t>(i)]) { matches_ckpt = false; break; }
+                }
+                if (matches_ckpt && backend.restore_prompt_checkpoint(0, ckpt_n)) {
+                    reuse = ckpt_n;
+                    fork_prefix_last_logits = fork_ckpt_last_logits;
+                }
+            }
             if (reuse == 0) {
                 backend.reset_slot(0);
                 reqs[0].cached_prefix.clear();
@@ -1180,6 +1245,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 reqs[0].ckpt_pics.clear();
                 fork_prefix_ids.clear();
                 fork_prefix_last_logits.clear();
+                fork_ckpt_ids.clear();
+                fork_ckpt_last_logits.clear();
             }
             const int to_read = new_n - reuse;
             if (to_read > 0) {
@@ -1444,7 +1511,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 proto("ERR %s", perr.c_str());
                 return true;
             }
-            if (pg.slot == 0) { fork_prefix_ids.clear(); fork_prefix_last_logits.clear(); }
+            if (pg.slot == 0) {
+                fork_prefix_ids.clear();
+                fork_prefix_last_logits.clear();
+                fork_ckpt_ids.clear();
+                fork_ckpt_last_logits.clear();
+            }
             if (pg.cmd == "GENERATE") {
                 int free_s = -1;
                 for (int s = 0; s < P; ++s) if (!reqs[s].active) { free_s = s; break; }
@@ -1466,7 +1538,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 proto("ERR %s", perr.c_str());
                 return true;
             }
-            if (pg.slot == 0) { fork_prefix_ids.clear(); fork_prefix_last_logits.clear(); }
+            if (pg.slot == 0) {
+                fork_prefix_ids.clear();
+                fork_prefix_last_logits.clear();
+                fork_ckpt_ids.clear();
+                fork_ckpt_last_logits.clear();
+            }
             if (pg.cmd == "GENERATE") {
                 req_id_to_slot[pg.req_id] = pg.slot;
             } else if (pg.cmd == "BGEN" && pg.slot_read && pg.max_new > 0) {

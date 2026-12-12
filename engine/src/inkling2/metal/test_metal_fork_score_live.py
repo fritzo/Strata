@@ -78,6 +78,21 @@ class ServeProc:
         parts = line.split()
         return int(parts[1]), int(parts[2]), int(parts[3]), float(parts[4])
 
+    def checkpoint(self):
+        self.cmd("CHECKPOINT")
+        line = self.readline()
+        if not line.startswith("CKPTOK "):
+            raise RuntimeError(f"CHECKPOINT failed: {line}")
+        return int(line.split()[1])
+
+    def rewind(self):
+        self.cmd("REWIND")
+        line = self.readline()
+        if not line.startswith("PREADY "):
+            raise RuntimeError(f"REWIND failed: {line}")
+        parts = line.split()
+        return int(parts[1]), int(parts[2]), int(parts[3]), float(parts[4])
+
     def fscore(self, branches, targets, mode="logit", branch_lp=False):
         opts = [f"mode={mode}"]
         if branch_lp:
@@ -224,7 +239,9 @@ def check_parity(engine, model, kv="fp16", env=None, label="default"):
             assert max_blp_err < 1.0, f"branch_lp err too high: {max_blp_err}"
             assert max_ns_err < 0.5, f"nonsplitk logit err too high: {max_ns_err}"
 
-            # 3) APPEND after FSCORE: slot 0 must still be pristine!
+            # 3) CHECKPOINT + APPEND + FSCORE + REWIND + APPEND(delta2) + FSCORE
+            ck_len = srv.checkpoint()
+            assert ck_len == plen
             delta = [rng.randrange(100, 60000) for _ in range(37)]
             n2, r2, rd2, _ = srv.append(delta)
             assert n2 == plen + 37 and r2 == plen and rd2 == 37
@@ -233,11 +250,26 @@ def check_parity(engine, model, kv="fp16", env=None, label="default"):
                 [rng.randrange(100, 60000) for _ in range(5)],
             ]
             sc_after, _, _ = srv.fscore(post_branches, targets, mode="logit")
+
+            # Rewind to checkpoint and append a different transient suffix delta2!
+            rw_n, rw_r, rw_rd, rw_ms = srv.rewind()
+            assert rw_n == plen and rw_r == plen and rw_rd == 0
+            delta2 = [rng.randrange(100, 60000) for _ in range(23)]
+            n3, r3, rd3, _ = srv.append(delta2)
+            assert n3 == plen + 23 and r3 == plen and rd3 == 23
+            sc_after2, _, _ = srv.fscore(post_branches, targets, mode="logit")
+
             for bi, br in enumerate(post_branches):
                 ref_after, _ = cold_solo_ref(srv, prefix + delta, br, targets, mode="logit")
                 err = max(abs(sc_after[bi][j] - ref_after[j]) for j in range(len(targets)))
-                print(f"  APPEND+FSCORE P={plen}+37 br={bi}: max_logit_err={err:.4f}")
+                ref_after2, _ = cold_solo_ref(srv, prefix + delta2, br, targets, mode="logit")
+                err2 = max(abs(sc_after2[bi][j] - ref_after2[j]) for j in range(len(targets)))
+                print(
+                    f"  APPEND+FSCORE P={plen}+37 br={bi}: max_logit_err={err:.4f} | "
+                    f"REWIND({rw_ms:.2f}ms)+APPEND(+23): max_logit_err={err2:.4f}"
+                )
                 assert err < 0.5, f"APPEND+FSCORE err too high: {err}"
+                assert err2 < 0.5, f"REWIND+APPEND+FSCORE err too high: {err2}"
     finally:
         srv.close()
 
