@@ -2,6 +2,7 @@
 #include "strata/core/peer_experts.hpp"
 
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
+#include "strata/core/p2p_safe.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -11,6 +12,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
 
+#include "../comm/uniep.hpp"   // STRATA_UNIEP_MULTICAST (opt-in): the window rows with no slot on the peer stay home
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -56,52 +58,7 @@ struct On {
 /// were zeros and the rows it sent back never arrived, so the first prompt's MoE output was garbage and the logits NaN.  Without
 /// peer access enabled the same copies are right (the driver stages them).  So the pair is asked once, with a small copy each way,
 /// whether the direct path really carries data.  true = both ways exact (or nothing could be tested: the old trust is kept).
-/// Returns false when two CUDA GPUs sit behind separate PCIe root ports (PHB / SYS topology) without
-/// NVLink / native P2P atomics. On such boards (e.g. Intel Xeon PHB + ACS, 2x RTX A4000) merely calling
-/// cudaDeviceEnablePeerAccess + cudaMemcpyPeer can fault GPU 1's CUDA context (unspecified launch failure)
-/// or stall at ~98 ms per copy. Skipping P2P upfront avoids poisoning the device and uses fast portable host staging.
-bool p2p_topology_safe(int dev0, int dev1) {
-    if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && np[0] != '\0' && std::atoi(np) == 0) return true;
-#if !defined(STRATA_USE_HIP)
-    int atomic_ok = 0;
-    if (cudaDeviceGetP2PAttribute(&atomic_ok, cudaDevP2PAttrNativeAtomicSupported, dev0, dev1) == cudaSuccess && atomic_ok) {
-        return true;   // NVLink or true hardware P2P switch with native atomics
-    }
-    (void) cudaGetLastError();
-#if defined(__linux__)
-    auto ancestors = [](int d) -> std::vector<std::string> {
-        char bdf[64] = {};
-        if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), d) != cudaSuccess) { (void) cudaGetLastError(); return {}; }
-        for (char* p = bdf; *p; ++p) *p = (char) std::tolower((unsigned char) *p);
-        std::string sys = std::string("/sys/bus/pci/devices/") + bdf;
-        char resolved[PATH_MAX] = {};
-        if (!realpath(sys.c_str(), resolved)) return {};
-        std::vector<std::string> parts;
-        std::string s(resolved);
-        size_t pos = 0;
-        while (pos < s.size()) {
-            size_t nxt = s.find('/', pos);
-            if (nxt == std::string::npos) nxt = s.size();
-            if (nxt > pos) parts.push_back(s.substr(pos, nxt - pos));
-            pos = nxt + 1;
-        }
-        if (!parts.empty()) parts.pop_back();   // drop the GPU's own BDF
-        return parts;
-    };
-    const auto a0 = ancestors(dev0), a1 = ancestors(dev1);
-    if (!a0.empty() && !a1.empty()) {
-        size_t common_bridges = 0;
-        const size_t n = std::min(a0.size(), a1.size());
-        for (size_t i = 0; i < n && a0[i] == a1[i]; ++i) {
-            // PCI bridge components look like "0000:00:02.0" (contains ':' and '.'), whereas root complex is "pci0000:00"
-            if (a0[i].find(':') != std::string::npos && a0[i].find('.') != std::string::npos) ++common_bridges;
-        }
-        if (common_bridges == 0) return false;   // PHB / NODE / SYS (no shared PCIe switch)
-    }
-#endif
-#endif
-    return true;
-}
+/// Unified PCIe P2P + Linux strict-IOMMU topology gate lives in strata/core/p2p_safe.hpp (`strata::core::p2p_topology_safe`).
 
 bool p2p_copies_data(int device) {
     constexpr size_t kN = 1 << 14;   // floats
@@ -165,6 +122,10 @@ PeerExperts::~PeerExperts() { close(); }
 
 void PeerExperts::close() {
     if (device_ < 0) return;
+    if (rows_window > 0)   // STRATA_UNIEP_MULTICAST: what the compaction kept home (rows of 4 * n_embd bytes)
+        std::fprintf(stderr, "strata peer: STRATA_UNIEP_MULTICAST sent %lld of %lld window rows (-%.1f%%, %.1f MiB kept off the link)\n",
+                     (long long) rows_sent, (long long) rows_window, 100.0 * (1.0 - (double) rows_sent / (double) rows_window),
+                     (double) (rows_window - rows_sent) * (double) H * 4.0 / 1048576.0);
     {
         On on(device_);
         if (stream_) cudaStreamSynchronize(stream_);
@@ -306,7 +267,11 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     uint64_t used = 0;
     for (const auto& pr : ranked) {
         if (primary.slot_of(pr.first, pr.second) >= 0) continue;
+#if defined(STRATA_HAVE_Q4S)
+        const uint64_t b = lay.blob_bytes(pr.first, pr.second);
+#else
         const uint64_t b = lay.blob_bytes(pr.first);
+#endif
         const uint64_t b256 = lay.native ? (b + 255) / 256 * 256 : lay.max_blob;
         if (used + b256 > budget) break;
         if (max_slots > 0 && (int64_t) pick.size() >= max_slots) break;
@@ -329,7 +294,11 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         if (advise && i + kAhead < pick.size()) (void) src.advise_pairs(&pick[i + kAhead], 1);
         const int32_t slot = cache_.admit(pr.first, pr.second);
         const uint8_t* b = src.blob(pr.first, pr.second);
+#if defined(STRATA_HAVE_Q4S)
+        if (slot < 0 || b == nullptr || !cache_.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first, pr.second))) {
+#else
         if (slot < 0 || b == nullptr || !cache_.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first))) {
+#endif
             err = "peer experts: fill failed: " + err;
             close();
             return false;
@@ -338,7 +307,11 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     }
     const auto& f0 = pick.front();
     if (!cache_.verify_slot(res_[(size_t) (f0.first * n_expert + f0.second)], src.blob(f0.first, f0.second), err,
+#if defined(STRATA_HAVE_Q4S)
+                            (int64_t) lay.blob_bytes(f0.first, f0.second))) {
+#else
                             (int64_t) lay.blob_bytes(f0.first))) {
+#endif
         err = "peer experts: " + err;
         close();
         return false;
@@ -482,6 +455,7 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
             d_blocks_finished_arr_ + (step % 256), s, d_flag, want
         );
     }
+    (void) cudaStreamQuery(s);   // #2188: hand the window to the GPU now (WDDM batches a stream's work until a driver call)
     return true;
 }
 
@@ -534,11 +508,31 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     m.count[1] = rows;
     entries_ += rows;
     launched_rows_ = rows;
+    // STRATA_UNIEP_MULTICAST=1 (opt-in, src/comm/uniep.hpp): each token already crosses once whatever number of its slots
+    // the peer computes; with the switch only the rows with at least one such slot cross (gathered into the pinned staging,
+    // the plan's token indices renumbered to the compact rows).  The peer computes every row it gets from the same values
+    // with the same row-wise kernels, so its results are bit-identical; the rows it does not get were never read.
+    static const bool uniep = strata::comm::uniep::multicast_on();
+    int64_t n_x = n_tok;   // the rows that cross
+    if (uniep) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "strata peer: STRATA_UNIEP_MULTICAST: only the window rows with a slot on the peer are sent\n");
+        }
+        n_x = strata::comm::uniep::compact_rows(kind, n_tok, k, 2, uniep_sent_, uniep_compact_);
+        for (int r = 0; r < rows; ++r) m.tok[r] = uniep_compact_[(size_t) m.tok[r]];
+        for (int64_t c = 0; c < n_x; ++c)
+            std::memcpy(h_x_ + c * H, x + (int64_t) uniep_sent_[(size_t) c] * H, (size_t) H * sizeof(float));
+        rows_sent += n_x;
+        rows_window += n_tok;
+    } else {
     // direct: x is the verifier's pinned (portable) doorbell row block - copied from where it is
     if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * H) * sizeof(float));
+    }
     On on(device_);
     const cudaStream_t s = stream_;
-    if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * H) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
+    if (!ck(cudaMemcpyAsync(d_x_, (direct && !uniep) ? x : h_x_, (size_t) (n_x * H) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
         !ck(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(Meta), cudaMemcpyHostToDevice, s), "plan", err))
         return false;
     Meta* dm = (Meta*) d_meta_;
@@ -546,8 +540,8 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     if (lay.native) {
         const auto& f = lay.fmt[(size_t) layer];
         // APR: Hadamard-folded gate/up take H (s * x); d_x_ is this device's private copy, rotated in place
-        if (f.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_tok, H, f.had_block, d_sx_, s);
-        strata::kernels::quantize_q8_1_rows(d_x_, n_tok, H, d_q8_, s);
+        if (f.had_gu) strata::kernels::hadamard_rows(d_x_, d_x_, n_x, H, f.had_block, d_sx_, s);
+        strata::kernels::quantize_q8_1_rows(d_x_, n_x, H, d_q8_, s);
         auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
         if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
         strata::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
@@ -576,6 +570,8 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         launched_direct_ = true;
         if (flag_target != nullptr) {
             signaled_target_flag_ = true;
+            // #2188: finish() does not touch the stream in this case, so hand its work to the GPU now (WDDM batches it)
+            (void) cudaStreamQuery(s);
         }
         return true;
     }
@@ -665,12 +661,38 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
     for (const Swap& s : swaps) {
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.layer * n_expert_ + s.out);
         const int32_t slot = res_[out];
+#if defined(STRATA_HAVE_Q4S)
+        if (lay.sk) {   // Qwen4 .strata (Q4S): a variable-size blob in pieces (header + mapped body), checked against the slot
+            const uint64_t need_bytes = lay.blob_bytes(s.layer, s.in);
+            if (slot < 0 || cache_.slot_capacity(slot) < (size_t) need_bytes) continue;
+            BlobPart bp[4];
+            const int np = src_->blob_parts(s.layer, s.in, bp);
+            if (gated && issued_layer >= 0 && issued_layer != s.layer) tick(issued_layer);
+            if (np > 0) {
+                if (!cache_.fill_slot_parts(slot, bp, np, refill_, err)) return false;
+            } else {
+                const uint8_t* b = src_->blob(s.layer, s.in);
+                if (b == nullptr) continue;
+                if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) need_bytes, cudaMemcpyHostToDevice,
+                                        refill_), "refill", err))
+                    return false;
+            }
+        } else {
+            const uint8_t* b = src_->blob(s.layer, s.in);
+            if (slot < 0 || b == nullptr) continue;
+            if (gated && issued_layer >= 0 && issued_layer != s.layer) tick(issued_layer);
+            if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
+                                    refill_), "refill", err))
+                return false;
+        }
+#else
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
         if (gated && issued_layer >= 0 && issued_layer != s.layer) tick(issued_layer);
         if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
                                 refill_), "refill", err))
             return false;
+#endif
         if (gated) {
             (*gate_has_)[(size_t) s.layer] = 1;
             *gate_last_ = std::max(*gate_last_, s.layer);

@@ -91,7 +91,7 @@ def drafting_choice_available(ctx, family: str | None = None) -> bool:
     (the Model step asks for the one under the cursor); default the chosen one."""
     from strata_control import drafting
     family = family if family is not None else getattr(getattr(ctx, "settings", None), "family", None)
-    if family not in drafting.SUPPORTED_FAMILIES or not drafting.ENGINE_SERVES_DFLASH2:
+    if family not in drafting.SUPPORTED_FAMILIES + drafting.NAMED_ONLY_FAMILIES or not drafting.ENGINE_SERVES_DFLASH2:      # the Coder too (owner 2026-12-15: "Auto = DFlash2 + menu")
         return False
     catalog = getattr(ctx, "catalog", None)
     backend, archs = drafting.hardware_for(catalog.installed_backend() if catalog is not None else None)   # #5109: the installed engine's family
@@ -407,6 +407,42 @@ class StartScreen(Base):
         if not it or it.key[0] != "preset":
             return
         name = it.key[1]
+        preset = next((p for p in self.presets if p.name == name), None)
+        disk_plan = None
+        if preset is not None and preset.family and preset.model:
+            try:
+                from strata_control import model_delete
+                tag = self.ctx.catalog.tag_of(preset.family, preset.model, getattr(preset, "custom_id", None))
+                cfg = self.ctx.catalog.installed_config(tag)
+                if cfg is not None:
+                    cand = model_delete.plan_delete(Path(cfg))
+                    if cand.get("can_delete_disk"):
+                        disk_plan = cand
+            except Exception:                                # noqa: BLE001 - best-effort lookup; preset deletion still works
+                disk_plan = None
+
+        def done_disk(choice: str | None) -> None:
+            if choice != "confirm_disk" or disk_plan is None:
+                return
+            from strata_control import model_delete
+            try:
+                res = model_delete.apply_delete(disk_plan, delete_files=True)
+            except model_delete.ModelDeleteError as e:
+                self.say(str(e), True)
+                return
+            try:
+                store.delete(name)
+            except store.PresetError as e:
+                self.say(str(e), True)
+                return
+            try:
+                self.ctx.rows = self.ctx.catalog.rows(self.ctx.computer.raw)
+                self.ctx.refresh_disk()
+            except Exception:                                # noqa: BLE001
+                pass
+            self.reload()
+            freed = model_delete.format_bytes(int(res.get("bytes_freed") or 0))
+            self.say(f"Deleted preset '{name}' and its local model files ({freed} freed).")
 
         def done(choice: str | None) -> None:
             if choice == "yes":
@@ -416,10 +452,28 @@ class StartScreen(Base):
                     self.say(str(e), True)
                 self.reload()
                 self.say(f"Deleted '{name}'. Models and tuning results were not touched.")
+            elif choice == "disk" and disk_plan is not None:
+                from strata_control import model_delete
+                size_str = model_delete.format_bytes(int(disk_plan["disk_bytes"]))
+                where = ", ".join(disk_plan["display_paths"][:2]) or str(disk_plan["config"])
+                self.app.push_screen(
+                    ConfirmScreen(
+                        f"Delete local model files for '{name}' from disk?",
+                        f"Removes {where} ({size_str}). Shared files (drafters, other models) are never touched.",
+                        [("no", "Cancel (keep everything)"),
+                         ("confirm_disk", f"Delete preset and model files (frees {size_str})")],
+                    ),
+                    done_disk,
+                )
 
+        options = [("yes", "Delete it"), ("no", "Keep it")]
+        if disk_plan is not None:
+            from strata_control import model_delete
+            size_str = model_delete.format_bytes(int(disk_plan["disk_bytes"]))
+            options.append(("disk", f"Delete preset and local model files (frees {size_str})"))
         self.app.push_screen(ConfirmScreen(f"Delete the preset '{name}'?",
                                            "Only the saved choices go. The model files and tuning results stay.",
-                                           [("yes", "Delete it"), ("no", "Keep it")]), done)
+                                           options), done)
 
     def action_back(self) -> None:
         self.app.exit(None)
@@ -478,7 +532,15 @@ class ModelScreen(Base):
     help_text = ("Pick the model. 'Needs' is the RAM + graphics memory the model's files take (the app's figure; the n-gram table stays on your SSD and is not counted). 'fits' means they fit the RAM and "
                  "the graphics memory together; 'may run slower' means part streams directly from your NVMe SSD (GPU + SSD or CPU + SSD with a bounded RAM ring and 0 swap). Neither is a block: you can still try it.")
 
-    BINDINGS = Base.BINDINGS + [Binding("o", "own", "Own files", show=False)]
+    BINDINGS = Base.BINDINGS + [Binding("o", "own", "Own files", show=False), Binding("u", "update_model", "Update to v3", show=False),
+                                Binding("d", "delete_model", "Delete model", show=False), Binding("delete", "delete_model", "Delete model", show=False)]
+
+    def hints_text(self) -> str:
+        text = self.hints
+        r = self.update_row()
+        if r is not None and r.installed:
+            text = text.replace("   Esc back", "   d delete   Esc back")
+        return text.replace("↑↓", self.g.updown)
 
     def body(self) -> ComposeResult:
         yield Static("", id="question", markup=False)
@@ -499,7 +561,7 @@ class ModelScreen(Base):
         w = self.width()
         longest = max((len(r.title) for r in getattr(self, "rows", [])), default=0) + 2      # T4: the longest name and a gap, so name and size never touch
         if w >= 100:
-            return [("Model", min(max(42, longest), 52)), ("Download", 10), ("Needs (RAM + VRAM)", 20), ("On this computer", 0)]
+            return [("Model", min(max(42, longest), 56)), ("Download", 10), ("Needs (RAM + VRAM)", 20), ("On this computer", 0)]
         return [("Model", min(max(41, longest), 43)), ("Size", 8), ("Needs", 7), ("Fits?", 0)]      # 80 columns: the verdict column keeps room (the long words are below the list)
 
     def build_menu(self, initial: bool = False) -> None:
@@ -515,7 +577,10 @@ class ModelScreen(Base):
         room = (m.size.width or self.width()) - 2 - sum(w for _t, w in cols[:-1])     # what is left of the line for the verdict (a scrollbar takes two cells: S2)
         for i, r in enumerate(self.rows):
             col = {"fits": "", "slower": WARN, "tight": WARN, "no": BAD, "disk": WARN}[r.verdict]
-            tag = (" (recommended)" if r.recommended else "") + (" (installed)" if r.installed else "") + (" [experimental]" if r.experimental else "") + ("" if r.offered else " [no longer offered]") + (" [update available]" if r.update else "")
+            gsq_tag = ""
+            if r.family == "nemochonk" and not r.custom and r.model.startswith("GSQ-RCO-"):
+                gsq_tag = " [Smartest GGUF]" if r.model == "GSQ-RCO-IQ3_S" else " [Balanced]" if r.model == "GSQ-RCO-IQ2_S" else " [Smallest GGUF]" if r.model == "GSQ-RCO-IQ2_XXS" else " [Recommended GGUF]"
+            tag = gsq_tag + (" (recommended)" if r.recommended else "") + (" (installed)" if r.installed else "") + (" [experimental]" if r.experimental else "") + ("" if r.offered else " [no longer offered]") + (" [update available]" if r.update else "")
             if r.custom:                                     # the person's own build: its name, a Custom marker and the size of its files (no download)
                 tag = f" [{CUSTOM_BADGE}]"
                 tag += " (installed)" if r.installed else ""
@@ -563,7 +628,9 @@ class ModelScreen(Base):
                     out.append("Your own files are used where they are; nothing is copied. Remove it with `strata models remove " + r.id + "` (only the run settings go).\n", style=MUTE)
                 if r.credit:
                     out.append(f"{r.credit}.\n", style=MUTE)
-                if r.update:
+                if r.update and r.family == "qwen4-35b-a3b":
+                    out.append(f"Update available: v3 ({self.update_words(r)}). Press u to update. The v2 file you have keeps working until the new one is downloaded and checked; it is deleted last." + (f" {r.update_hint}" if r.update_hint else "") + "\n", style=WARN)
+                elif r.update:
                     out.append("A newer file of this model is available (re-run setup for it); the one you have keeps working and is not deleted.\n", style=MUTE)
                 if r.verdict != "fits":
                     out.append(f"{r.sentence}. ", style=BAD if r.verdict == "no" else WARN)
@@ -587,6 +654,160 @@ class ModelScreen(Base):
 
     def on_cursor(self) -> None:
         pass
+
+    # ---- the .strata v3 update of an installed Qwen4-35B-A3B Compact or Balanced (strata_cli/tier_update_cmd.py: the same code the app's Update button runs)
+    def update_row(self):
+        m = self.menu()
+        cur = m.current if m else None
+        if cur is None or not hasattr(self, "rows"):
+            return None
+        return next((x for x in self.rows if row_key(x) == cur.key), None)
+
+    def update_words(self, r, engine: dict | None = None) -> str:
+        from strata_control import qwen4_family
+        try:
+            gb = qwen4_family.FILES[qwen4_family.MODEL_FILES[r.model]][0] / 1e9
+        except KeyError:
+            return "a download"
+        if engine and engine.get("bytes"):                       # W1-13: the newer Qwen4 engine comes first, in the same click: the size includes it
+            return f"{gb + engine['bytes'] / 1e9:.0f} GB ({gb:.0f} GB for the model and {engine['bytes'] / 1e9:.1f} GB for the newer Qwen4 engine, which is installed first)"
+        return f"{gb:.0f} GB"
+
+    def update_engine(self, cfg) -> dict | None:
+        """The engine step of this update (qwen4_update.engine_plan), None when the engine here is good enough."""
+        try:
+            import json as _json
+            from strata_control import qwen4_update
+            return qwen4_update.engine_plan(_json.loads(Path(cfg).read_text(encoding="utf-8-sig")))
+        except Exception:                                        # noqa: BLE001
+            return None
+
+    def action_update_model(self) -> None:
+        if self.input_open():
+            return
+        r = self.update_row()
+        if r is None or r.family != "qwen4-35b-a3b" or not r.update:
+            self.say("There is no update for this model.")
+            return
+        if getattr(self, "_updating", False):
+            self.say("The update is running.")
+            return
+        cfg = self.ctx.catalog.installed_config(r.id)
+        if cfg is None:
+            self.say("This model's run settings were not found, so it cannot be updated from here.", True)
+            return
+
+        def done(choice: str | None) -> None:
+            if choice == "go":
+                self.start_update(r, Path(cfg))
+
+        engine = self.update_engine(cfg)
+        self.app.push_screen(ConfirmScreen(f"Update {r.title} to the v3 file?",
+                                           (f"The Qwen4 engine is updated first. " if engine else "")
+                                           + f"About {self.update_words(r, engine)} are downloaded next to the file you have, checked, and put in place; the old file is deleted last. "
+                                           "If anything fails, nothing is changed. Stop the model first if it is running." + (f" {r.update_hint}" if r.update_hint else ""),
+                                           [("go", "Update now"), ("no", "Later")]), done)
+
+    def action_delete_model(self) -> None:
+        """#10925: delete an installed model's Strata entry and (when Strata-managed) its local files from disk."""
+        if self.input_open():
+            return
+        r = self.update_row()
+        if r is None or not r.installed:
+            self.say("This model is not installed on this computer.")
+            return
+        cfg = self.ctx.catalog.installed_config(r.id)
+        if cfg is None:
+            self.say("This model's run settings were not found, so it cannot be deleted from here.", True)
+            return
+        from strata_control import model_delete
+        try:
+            plan = model_delete.plan_delete(Path(cfg))
+        except model_delete.ModelDeleteError as e:
+            self.say(str(e), True)
+            return
+
+        def done(choice: str | None) -> None:
+            if choice not in ("config", "disk"):
+                return
+            delete_files = choice == "disk"
+            try:
+                res = model_delete.apply_delete(plan, delete_files=delete_files)
+            except model_delete.ModelDeleteError as e:
+                self.say(str(e), True)
+                return
+            try:
+                self.ctx.rows = self.ctx.catalog.rows(self.ctx.computer.raw)
+                self.rows = self.ctx.rows
+                self.ctx.refresh_disk()
+                self.build_menu()
+            except Exception:                                # noqa: BLE001 - the list is read again at the next start
+                pass
+            if delete_files:
+                freed = model_delete.format_bytes(int(res.get("bytes_freed") or 0))
+                self.say(f"Deleted {r.title} from disk ({freed} freed).")
+            else:
+                self.say(f"Removed {r.title} from Strata. Model files stay on disk.")
+
+        if plan["can_delete_disk"]:
+            size_str = model_delete.format_bytes(int(plan["disk_bytes"]))
+            where = ", ".join(plan["display_paths"][:2]) or str(plan["config"])
+            detail = f"Files: {where} ({size_str}). Shared files (drafters, other models) are never touched."
+            options = [
+                ("no", "Cancel (keep everything)"),
+                ("config", "Remove from Strata only (keep model files on disk)"),
+                ("disk", f"Delete model files from disk (frees {size_str})"),
+            ]
+            self.app.push_screen(ConfirmScreen(f"Delete {r.title}?", detail, options), done)
+        else:
+            detail = "Only Strata's run settings are removed. Your own model files on disk are not touched."
+            options = [
+                ("no", "Cancel (keep everything)"),
+                ("config", "Remove from Strata (keep model files on disk)"),
+            ]
+            self.app.push_screen(ConfirmScreen(f"Remove {r.title} from Strata?", detail, options), done)
+
+    def start_update(self, r, cfg: Path) -> None:
+        import threading
+        from strata_cli import tier_update_cmd
+        self._updating = True
+        app = self.app
+        say = lambda text, warn=False: app.call_from_thread(self.say, text, warn)      # noqa: E731
+
+        def work() -> None:
+            res: dict = {}
+            try:
+                def on_event(ev: dict) -> None:
+                    if ev.get("event") == "progress" and ev.get("total"):
+                        engine_step = "engine" in str(ev.get("step") or "").lower()
+                        say(f"Updating the Qwen4 engine: {ev['done'] / 1e9:.2f} of {ev['total'] / 1e9:.2f} GB" if engine_step else f"Updating {r.title}: {ev['done'] / 1e9:.1f} of {ev['total'] / 1e9:.1f} GB")
+                    elif ev.get("event") == "line" and ev.get("text"):
+                        say(str(ev["text"])[:200])
+                res = tier_update_cmd.run_update(cfg, on_event)
+            except Exception as e:                           # noqa: BLE001 - the model keeps running as before
+                res = {"updated": False, "note": f"The update could not run ({e}). Nothing was changed."}
+            finally:
+                self._updating = False
+            if res.get("updated"):
+                app.call_from_thread(self.after_update, r, True, "")
+            else:
+                app.call_from_thread(self.after_update, r, False, str(res.get("note") or "The update did not finish. Nothing was changed."))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.say(f"Updating {r.title} to the v3 file ... (Esc leaves it running; the old file stays until the new one is checked)")
+
+    def after_update(self, r, ok: bool, note: str) -> None:
+        if ok:
+            try:
+                self.ctx.rows = self.ctx.catalog.rows(self.ctx.computer.raw)
+                self.rows = self.ctx.rows
+                self.ctx.refresh_disk()
+                self.build_menu()
+            except Exception:                                # noqa: BLE001 - the list is read again at the next start
+                pass
+            self.say(f"{r.title} is now the v3 file.")
+        else:
+            self.say(note, True)
 
     def flow(self) -> list[str]:
         """S1: "Step 1 of 10" counts the steps of the model under the cursor, so the number is the one every later step shows (the Drafting step
@@ -1061,16 +1282,18 @@ class ContextScreen(Base):
         s, cat = self.ctx.settings, self.ctx.catalog
         items = []
         sel = 0
+        trained = S.trained_context(s)
+        trained_limit = trained if trained is not None else 262144        # a family with no declared maximum keeps the shared table's 256K rule
         sizes = cat.contexts_for(s.family, s.model)
         for i, c in enumerate(sizes):
             kvgb = self._kv_gb(c)
             note, style = "", ""
             if c == self.rec:
                 note = "recommended"
-            elif c > max(self.rec * 2, 131072) and c <= 262144:
+            elif c > max(self.rec * 2, 131072) and c <= trained_limit:
                 note, style = "tight on this computer", WARN
-            elif c > 262144:
-                note, style = "experimental: rope scaling", WARN
+            elif c > trained_limit:
+                note, style = ("experimental: rope scaling" if trained is None else "past what the model was trained on"), WARN
             items.append(Item([S.context_label(c), S.words_for(c), f"+{kvgb:.1f} GB", Cell(note, style)], key=c))
             if c == s.context:
                 sel = i
@@ -1126,8 +1349,10 @@ class ContextScreen(Base):
         cur = self.menu().current if self.menu() else None
         out = Text("More context lets agents read bigger projects. It uses more memory and the first reply of a long chat is slower. "
                    "The memory shown is only the extra for the conversation itself.", style=MUTE)
-        if cur is not None and isinstance(cur.key, int) and cur.key > 262144:
-            out.append("\nThis is past what the model was trained on; setup adds rope scaling and answers may get less reliable.", style=WARN)
+        trained = S.trained_context(self.ctx.settings)
+        trained_limit = trained if trained is not None else 262144        # a family with no declared maximum keeps the shared table's 256K rule
+        if cur is not None and isinstance(cur.key, int) and cur.key > trained_limit:
+            out.append("\nThis is past what the model was trained on" + ("; setup adds rope scaling and answers may get less reliable." if trained is None else "."), style=WARN)
         return out
 
     def action_memory(self) -> None:
@@ -1218,7 +1443,9 @@ class PicturesScreen(Base):
         if S.is_hy4_gguf(self.ctx.settings):
             from strata_control import hy4_flash
             exe = hy4_flash.find_engine(self.ctx.settings, self.ctx.catalog.src)
-            return "present" if exe and "vision" in hy4_flash.runtime_capabilities(str(exe)) else "missing"
+            if not exe:
+                return "unknown"
+            return "present" if "vision" in hy4_flash.runtime_capabilities(str(exe)) else "missing"
         if self.is_native_strata():
             return "present"
         return self.ctx.catalog.reader_state()
@@ -1227,7 +1454,7 @@ class PicturesScreen(Base):
         s = self.ctx.settings
         r = self.row()
         self.supported = True if r is None else r.images
-        self.not_on_card = False if self.is_native_strata() else self.ctx.catalog.pictures_not_on_card()
+        self.not_on_card = False if (self.is_native_strata() or S.is_hy4_gguf(s)) else self.ctx.catalog.pictures_not_on_card(s.family)        # the family exempts Qwen4 (strata-q4-lite reads pictures itself), Ling, Hy4 and Inkling: asked without it a Linux Intel Arc card said "not available on Intel Arc cards yet" for a Qwen4 tier (0.2.30 known issue)
         items = [Item(["No pictures"], key="off")]
         if self.supported and self.not_on_card:              # T14: an Intel Arc card starts text-only for now: do not offer what does not work
             items.append(Item([Cell("Yes, read pictures: not available on Intel Arc cards yet", MUTE)], key="on", enabled=False))
@@ -1235,14 +1462,14 @@ class PicturesScreen(Base):
             items.append(Item(["Yes, read pictures" + ("  (this engine has no picture reader)" if self.reader() == "missing" else "")], key="on"))
         else:
             items.append(Item([Cell("Yes, read pictures: not available for this model yet", MUTE)], key="on", enabled=False))
-        sel = 1 if (s.vision is not None or not S.is_hy4_gguf(s)) and s.vision not in ("off", "no") and self.supported and not self.not_on_card and self.reader() != "missing" else 0       # pictures are on unless someone said off
+        sel = 1 if s.vision not in ("off", "no") and self.supported and not self.not_on_card and self.reader() != "missing" else 0       # pictures are on unless someone said off
         self.query_one(Menu).set_items(items, sel)
         self.paint()
 
     def explain(self) -> Text:
         if S.is_hy4_gguf(self.ctx.settings):
-            return Text("hy4-flash reads pictures with an optional CUDA encoder. Put the hy4-flash mmproj GGUF beside the language model. "
-                        "Turning pictures on sets aside 2 GiB of GPU memory.", style=MUTE)
+            return Text("Hy4.1-Flash reads pictures with mmproj-Hy4.1-flash-bf16.gguf (CPU default with 0 VRAM on < 22 GB GPUs, "
+                        "GPU on >= 24 GB / UMA; override with --vision-mode cpu|gpu). Cleanly skipped if absent.", style=MUTE)
         if not self.supported:
             return Text("This model cannot read pictures yet, so pictures stay off. Pick another model if you need them.", style=WARN)
         if self.is_hy4():
@@ -1273,7 +1500,7 @@ class PicturesScreen(Base):
     def commit(self) -> None:
         key = self.menu().current.key
         if key == "on":                                    # yes: the reader on the card (NVIDIA, AMD) or the CPU, as the default says
-            if self.is_native_strata():
+            if self.is_native_strata() or S.is_hy4_gguf(self.ctx.settings):
                 key = "on"
             else:
                 device = self.ctx.catalog.picture_default(True)
@@ -2038,7 +2265,7 @@ class SaveScreen(Base):
                  *([("Cards", cards)] if cards else []),                       # T8: Main / Helper / Off of each card
                  ("Context", S.context_label(s.context) + ctx_kv),
                  ("Pictures", "on" if s.vision not in ("off", "no") else "off"),
-                 *([("Drafting", "off" if s.drafting == "off" else "DFly2 (built-in)")] if is_hy4 else
+                 *([("Drafting", "off" if s.drafting == "off" else ("DFly2.1" if S.is_hy4_gguf(s) else "DFly2 (built-in)"))] if is_hy4 else
                    [("Drafting", "off" if s.drafting == "off" else "DFlash 2")] if is_inkling else
                    [("Drafting", dict(DraftingScreen.CHOICES).get(s.drafting or ("off" if modelstate.layer_off_without_choice(self.ctx.base_config()) else "auto"), "Auto (recommended)"))] if drafting_choice_available(self.ctx) else []),
                  *([("Parallel", f"{s.parallel} at a time" if s.parallel else f"fit to your card ({8 if (self.ctx.computer.main_vram_gb or 0) >= 22 else 4 if (self.ctx.computer.main_vram_gb or 0) >= 15 else 1})")] if is_inkling else
@@ -2170,7 +2397,7 @@ class SaveScreen(Base):
             if s.family == "hy4-flash":
                 model = dict(lines)["Model"]
                 rows = [f"{model} \u00b7 {S.context_label(s.context)}",
-                        f"Pictures {'on' if s.vision not in ('off', 'no') else 'off'} \u00b7 Drafting {'off' if s.drafting == 'off' else 'DFly2'}",
+                        f"Pictures {'on' if s.vision not in ('off', 'no') else 'off'} \u00b7 Drafting {'off' if s.drafting == 'off' else ('DFly2.1' if S.is_hy4_gguf(s) else 'DFly2')}",
                         *self.compact_download_rows(),
                         f"Access {s.access}, port {s.port}"]
             elif s.family == "inkling-2-mini":

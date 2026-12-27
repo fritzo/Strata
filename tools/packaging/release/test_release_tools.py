@@ -683,6 +683,31 @@ class PublishStages(unittest.TestCase):
         with self.assertRaises(SystemExit):
             p.run("upload")                                                               # no uploads into a public release
 
+    def test_the_verify_stage_defaults_its_key_file_to_the_shipped_update_keys(self):
+        """W1-10: feed_tool verify-feed requires --pub; without one the live verify died on a usage error.  The default is the release worktree's terminal/strata_control/update_keys.json."""
+        class Stop(Exception):
+            pass
+        seen = []
+
+        def record(cmd, label, ok=(0,)):
+            seen.append(list(cmd))
+            raise Stop()
+        for given, want in ((None, self.work / "terminal" / "strata_control" / "update_keys.json"), (self.d / "test.pub.json", self.d / "test.pub.json")):
+            seen.clear()
+            p = self.pub()
+            p.pub = given
+            p.sh = record
+            with self.assertRaises(Stop):
+                p.stage_verify()
+            cmd = seen[0]
+            self.assertEqual(cmd[cmd.index("--pub") + 1], str(want))
+            self.assertEqual(cmd[3], "verify-feed")
+
+    def test_the_shipped_key_file_is_what_feed_tool_reads(self):
+        keys = Path(__file__).resolve().parents[3] / "terminal" / "strata_control" / "update_keys.json"
+        self.assertTrue(keys.is_file(), keys)
+        self.assertTrue(json.loads(keys.read_text(encoding="utf-8-sig")))
+
     def test_a_moved_main_stops_the_git_stage(self):
         git(self.work, "push", "-q", "--force", str(self.remote), "%s:refs/heads/other" % self.new)
         other = self.d / "other"
@@ -701,6 +726,32 @@ class PublishStages(unittest.TestCase):
         with self.assertRaises(SystemExit) as e:
             self.pub(notes=self.notes).run("draft")
         self.assertIn("secretword", str(e.exception))
+
+
+class WindowsSyclArchGate(unittest.TestCase):
+    def _make_sycl_q4_pkg(self, root: Path, archs: list[str]) -> Path:
+        folder = root / ("9.9.8-windows-x86_64-sycl-" + "_".join(archs))
+        folder.mkdir(parents=True)
+        exe = b"MZ-sycl"
+        (folder / "strata.exe").write_bytes(exe)
+        man = {
+            "schema_version": 1, "id": "strata-q4-lite", "version": "9.9.8",
+            "platform": "windows-x86_64", "backend": "sycl", "shape": "q4_lite",
+            "archs": archs, "entrypoint": "strata.exe",
+            "files": [{"path": "strata.exe", "sha256": hashlib.sha256(exe).hexdigest(), "bytes": len(exe)}],
+        }
+        (folder / "engine-component.json").write_text(json.dumps(man), encoding="utf-8")
+        return folder
+
+    def test_missing_bmg_g21_is_rejected_by_manifest_check(self):
+        import verify_pkg_manifest as vpm
+        with tempfile.TemporaryDirectory() as td:
+            bad_pkg = self._make_sycl_q4_pkg(Path(td), ["bmg-g31"])
+            bad, _ = vpm.check_folder(str(bad_pkg))
+            self.assertTrue(any("bmg-g21" in m for m in bad), bad)
+            good_pkg = self._make_sycl_q4_pkg(Path(td), ["bmg-g31", "bmg-g21"])
+            ok, _ = vpm.check_folder(str(good_pkg))
+            self.assertEqual(ok, [])
 
 
 if __name__ == "__main__":

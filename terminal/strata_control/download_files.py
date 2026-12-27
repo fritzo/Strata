@@ -26,29 +26,47 @@ def urls_for(setup, spec: dict, f: dict) -> list[str]:
     try:
         from strata_control import qwen4_family
         if family == qwen4_family.FAMILY:
-            if model in qwen4_family.GGUF_BUILDS and role in ("shard1", "shard2", "mmproj", "mtp"):
+            if model in qwen4_family.GGUF_BUILDS and role in ("shard1", "shard2", "mmproj", "mtp", *(o["role"] for o in qwen4_family.GGUF_PLE_OPTIONS.values())):
                 return list(setup.qwen4_gguf_urls(role, model))
-            out: list[str] = []
-            for src in qwen4_family.sources():
-                out += qwen4_family.urls_for(name, src)
-            return out
+            return list(setup.qwen4_repo_plan(name)[0])         # the hosts in the order of the Download source setting (see plain_qwen4_repo_file)
         own = (getattr(setup, "OWN_PATH_FAMILIES", None) or {}).get(family)
         if own:
             base = own["mmproj_hf"] if role == "mmproj" and own.get("mmproj_hf") else own["hf"]
             return [base + name]
-        for modname in ("ling32_family", "inkling_family", "hy4_family"):
+        if family == "hy4-flash":
+            from strata_control import hy4_gguf, hy4_family
+            if name in hy4_gguf.FILES or hy4_gguf.is_build(model):
+                return [hy4_gguf.url_of(name)]
+            out = []
+            for src in hy4_family.sources():
+                out += hy4_family.urls_for(name, src)
+            return out
+        for modname in ("ling32_family", "inkling_family", "nemochonk_family"):
             mod = __import__(f"strata_control.{modname}", fromlist=["x"])
             if getattr(mod, "FAMILY", None) == family:
                 out = []
-                for src in mod.sources():
+                srcs = mod.sources_for_file(name) if hasattr(mod, "sources_for_file") else mod.sources()
+                for src in srcs:
                     out += mod.urls_for(name, src)
                 return out
-        if family == "hy4-flash":
-            from strata_control import hy4_gguf
-            return [hy4_gguf.url_of(name)]
+        if family == "glimmer":
+            from strata_control import glimmer_family
+            return glimmer_family.urls_for(name)
     except Exception:                                     # noqa: BLE001 - no source is said as such below
         return []
     return []
+
+
+def plain_qwen4_repo_file(spec: dict, f: dict) -> bool:
+    """Is this file one of the Qwen4-35B-A3B repo files (a .strata tier, the sidecars, the PLE tables, Loop), which setup.qwen4_download fetches from its model hosts in the order of the
+    Download source setting (a host that fails or serves the wrong bytes hands over to the next, a .part goes on there)?  Not Unsloth's GGUF builds: those have their own two-host plan."""
+    parts = str(f.get("key") or "").split("|")
+    family, model = (parts[0], parts[1]) if len(parts) >= 4 else (spec.get("family"), spec.get("model"))
+    try:
+        from strata_control import qwen4_family
+        return family == qwen4_family.FAMILY and model not in qwen4_family.GGUF_BUILDS and f.get("name") in qwen4_family.FILES
+    except Exception:                                     # noqa: BLE001
+        return False
 
 
 def main(spec_path: str) -> int:
@@ -64,6 +82,20 @@ def main(spec_path: str) -> int:
         if f.get("skip") and dest.is_file():
             setup.event("file", name=f["name"], state="done")
             continue
+        # Hy4.1-Flash Shard-2 deduplication: reuse an already-verified Hy4.1 Shard 2 in the same folder (saves 59 GiB)
+        if spec.get("family") == "hy4-flash":
+            from strata_control import hy4_gguf
+            if hy4_gguf.is_shard2_name(f["name"]):
+                build = hy4_gguf.canonical(spec.get("model"))
+                if build:
+                    try:
+                        deduped = hy4_gguf.deduplicate_shard2(dest.parent, build, verify=True)
+                    except ValueError as exc:
+                        setup.event("error", message=str(exc), kind="bad_shard2")
+                        return 1
+                    if deduped is not None and dest.is_file():
+                        setup.event("file", name=f["name"], state="done")
+                        continue
         setup.own_files_in(dest.parent)                   # finish marks in Strata's marks/, not beside the file
         urls = urls_for(setup, spec, f)
         if not urls:
@@ -71,19 +103,35 @@ def main(spec_path: str) -> int:
             return 2
         setup.event("file", name=f["name"], state="downloading")
         last = None
-        for i, url in enumerate(urls):
+        if plain_qwen4_repo_file(spec, f) and hasattr(setup, "qwen4_download") and f.get("bytes") and f.get("sha256"):
             try:
-                setup.download(url, dest, f["name"])
-                last = None
-                break
-            except SystemExit as exc:                     # fail() ended this source: the next one gets its turn
-                last = exc
-        if last is not None:
-            return 1
-        if f.get("sha256") and f.get("bytes"):
-            try:
-                setup.verify_sha256(dest, int(f["bytes"]), str(f["sha256"]), own=False)
+                setup.qwen4_download(f["name"], dest, f["name"], size=int(f["bytes"]), sha=str(f["sha256"]))
             except SystemExit:
                 return 1
+        else:
+            for i, url in enumerate(urls):
+                try:
+                    setup.download(url, dest, f["name"])
+                    last = None
+                    break
+                except SystemExit as exc:                 # fail() ended this source: the next one gets its turn
+                    last = exc
+            if last is not None:
+                return 1
+        if f.get("sha256") and f.get("bytes"):
+            alt = tuple(str(x) for x in (f.get("alt_sha256") or ()))
+            note = f"  {f['name']} is an earlier published revision (identical trunk); it is used as it is" if alt else None
+            try:
+                setup.verify_sha256(dest, int(f["bytes"]), str(f["sha256"]), own=False, also=alt, also_note=note)
+            except SystemExit:
+                return 1
+        if spec.get("family") == "hy4-flash":
+            from strata_control import hy4_gguf
+            if hy4_gguf.is_shard2_name(f["name"]):
+                try:
+                    hy4_gguf.verify_shard2(dest)
+                except ValueError as exc:
+                    setup.event("error", message=str(exc), kind="bad_shard2")
+                    return 1
         setup.event("file", name=f["name"], state="done")
     return 0

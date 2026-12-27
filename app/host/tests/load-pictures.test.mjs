@@ -386,15 +386,16 @@ test('the Models page sends a plain Load, not the installer, when the only gap i
   const { build } = await import('esbuild');
   const built = await build({ stdin: { contents: "export * from './src/lib/native-catalog';", resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' } });
   const { fetchesPictures, PICTURE_FETCH_FAMILIES } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
-  for (const family of ['qwen', 'coder', 'unsloth', 'gyro', 'swift', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'qwen4-35b-a3b']) assert.equal(fetchesPictures({ sourceFamily: family }, true), true, family);
+  for (const family of ['qwen', 'coder', 'unsloth', 'gyro', 'swift', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'glimmer', 'deepseek41', 'qwen4-35b-a3b']) assert.equal(fetchesPictures({ sourceFamily: family }, true), true, family);
   for (const family of ['nvfp4', 'qwen36', undefined]) assert.equal(fetchesPictures({ sourceFamily: family }, true), false, `${family} keeps the installer`);
   assert.equal(fetchesPictures({ sourceFamily: 'qwen' }, false), false, 'a source checkout has no Control to fetch them');
   assert.equal(fetchesPictures({ sourceFamily: 'qwen' }, undefined), false);
   assert.equal(fetchesPictures(undefined, true), false);
-  assert.deepEqual(PICTURE_FETCH_FAMILIES.slice().sort(), ['coder', 'gyro', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'qwen', 'qwen4-35b-a3b', 'swift', 'unsloth']);
+  assert.deepEqual(PICTURE_FETCH_FAMILIES.slice().sort(), ['coder', 'deepseek41', 'glimmer', 'gyro', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'nemochonk', 'qwen', 'qwen4-35b-a3b', 'swift', 'unsloth']);
   const screen = read('../src/components/NativeModels.tsx');
   assert.match(screen, /const picturesByLoad = fetchesPictures\(selectedSize, native\?\.packaged\)/);
-  assert.match(screen, /\(!selectedSize\?\.images \|\| vision === 'no' \|\| picturesByLoad \|\| installed\.images && installed\.images !== 'off'\)/, 'the shortcut to a plain Load no longer needs the pictures to be prepared');
+  assert.match(screen, /picturesByLoad, isLingSelected, isQ4Selected, q4Own/, 'the page hands the picture-by-Load fact to the load-or-prepare decision (W1-14: src/lib/load-decision.ts)');
+  assert.match(read('../src/lib/load-decision.ts'), /\(!c\.imagesOffered \|\| c\.vision === 'no' \|\| \(!!installed\.images && installed\.images !== 'off'\) \|\| \(c\.picturesByLoad && !c\.isQ4Selected\)\)/, 'the shortcut to a plain Load: the Load fetches the picture files itself for every family but Qwen4, whose config needs its picture setting prepared (defect D)');
   assert.match(screen, /loadedSelected\?\.picturesNote \? <p className="small muted native-vision-note" role="status">/, 'a failed picture download keeps one clear line under the checkbox');
   assert.doesNotMatch(screen, /Download picture-reading files|Picture reading needs a few more files/, 'GUI-FB2 item 1: no button and no offer sentence: Load model does it');
   assert.doesNotMatch(screen, /kind: 'pictures'/, 'the page no longer posts the picture-only step');
@@ -446,6 +447,30 @@ test('settings_epoch: a Control answer with stale and refresh arrives in the ins
   try { assert.equal('settings_epoch' in (await f.native.refresh(true)).installed.models[0], false); } finally { await f.native.close(); f.cleanup(); }
   f = fixture();                          // no installed list at all
   try { assert.equal('settings_epoch' in (await f.native.refresh(true)).installed.models[0], false); } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('settings_epoch: direct load auto-refreshes an untouched stale config and leaves a hand-edited one untouched', async () => {
+  // 1. Untouched stale config (refresh: true) -> load triggers strata_install once to re-plan before starting
+  let f = fixture({ epoch: { stale: true, refresh: true, why: 'its engine options were planned by an older Strata' } });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, loadOp(f).id);
+    assert.equal(job.state, 'done', job.error);
+    const installs = f.rpc.filter(p => p.name === 'strata_install' && p.arguments?.confirm === true);
+    assert.equal(installs.length, 1, 'untouched stale config auto-refreshes via strata_install before load');
+    assert.equal(installs[0].arguments.model, 'IQ3_S');
+    assert.equal(f.saved.length, 1, 'model still loads after refresh');
+  } finally { await f.native.close(); f.cleanup(); }
+  // 2. Hand-edited stale config (refresh: false) -> load NEVER runs strata_install behind the user's back
+  f = fixture({ epoch: { stale: true, refresh: false, why: 'changed by hand' } });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, loadOp(f).id);
+    assert.equal(job.state, 'done', job.error);
+    const installs = f.rpc.filter(p => p.name === 'strata_install' && p.arguments?.confirm === true);
+    assert.equal(installs.length, 0, 'hand-edited stale config is never overwritten');
+    assert.equal(f.saved.length, 1);
+  } finally { await f.native.close(); f.cleanup(); }
 });
 
 // A20: the "Download source" setting is the file Control reads (tools/download_source.py: download-source.json beside the settings file, {"download_source": word}); nothing saved is Automatic
@@ -544,9 +569,9 @@ test('Qwen4 Compact on CUDA, Control says the engine has no reader (an older eng
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('Qwen4 Compact on AMD (hip): Read pictures is not offered and the start carries no --vision, even when the saved config has it and the load asks for pictures (an AMD user who ticked it in 0.2.28); sycl the same', async () => {
+test('Qwen4 Compact on AMD (hip): Read pictures is not offered and the start carries no --vision, even when the saved config has it and the load asks for pictures (an AMD user who ticked it in 0.2.28); Intel Arc (sycl) is the other table (qwen4-intel-tiers.test.mjs)', async () => {
   /* AMD-CHECK, RX 7900 XT 20 GB, Ultra, rx7900 0.1.76: with --vision the engine reserves card memory for the reader at START (no --vision-reserve-mib on hip): experts on the card 97.3% -> 78.8%, decode 70.3 -> 22.9 tok/s, before any picture is sent. HIP stays as in 0.2.28. */
-  for (const backend of ['hip', 'sycl']) {
+  for (const backend of ['hip']) {
     for (const ask of [{ vision: 'yes' }, { vision: 'cpu' }, {}, { vision: 'no' }]) {
       const f = fixture({ q4: { backend, images: true } });          // the saved run config of this fixture holds --vision <Vision.strata>, as 0.2.28 wrote it when the person ticked Read pictures
       try {

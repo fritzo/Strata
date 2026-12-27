@@ -31,6 +31,7 @@ class ModelState:
     folder: Path | None = None       # where the model lives now (its data folder), None when not installed
     on_disk_gb: float = 0.0          # weights already in the model's folder (a partial download)
     notes: list[str] = field(default_factory=list)
+    update: dict | None = None       # Qwen4-35B-A3B Compact / Balanced still the v2 file: qwen4_family.tier_update (the v3 file is offered; v2 stays valid and runs)
 
     @property
     def remaining_gb(self) -> float:
@@ -98,10 +99,10 @@ def resolved_drafting(drafting: str | None, family: str | None, *, model_name: s
 def drafting_for_family(choice: str | None, family: str | None) -> str | None:
     """The Drafting choice to keep when the model changes to `family`: DFlash2/MTP/Off belong to Qwen3.8-Flash-Next (qwen, gyro, unsloth);
     native .strata models (Inkling-2-Mini, Hy4-Flash) keep 'off' or 'auto'; any other model (Coder, Swift, NVFP4) goes back to Auto (None)."""
-    if family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "qwen4-35b-a3b"):
+    if family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer"):
         return choice if choice in ("auto", "off") else None
     from strata_control import drafting as _d
-    return choice if (not family or family in _d.SUPPORTED_FAMILIES) else None
+    return choice if (not family or family in _d.SUPPORTED_FAMILIES + _d.NAMED_ONLY_FAMILIES) else None
 
 
 def drafting_to_save(key: str, saved: object) -> str | None:
@@ -141,6 +142,12 @@ def mmproj_name(catalog, family: str | None) -> str:
     if family == "qwen4-35b-a3b":
         from strata_control import qwen4_family
         return qwen4_family.VISION_FILE
+    if family == "nemochonk":
+        from strata_control import nemochonk_family
+        return nemochonk_family.VISION_FILE
+    if family == "glimmer":
+        from strata_control import glimmer_family
+        return glimmer_family.VISION_FILE
     try:
         _m, families, _c, _s = catalog.tables()
         name = (families.get(family or "") or {}).get("mmproj")
@@ -173,13 +180,26 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     data = Path(data_dir) if data_dir else None
     if model_path:
         st.own_files = True
-        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
-            from strata_control import hy4_family, inkling_family, ling32_family, qwen4_family
-            fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer"):
+            from strata_control import glimmer_family, hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
+            fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else nemochonk_family if family == "nemochonk" else qwen4_family if family == "qwen4-35b-a3b" else glimmer_family if family == "glimmer" else hy4_family
             p = Path(model_path)
             own_dir = p if p.is_dir() else p.parent
             if wants_pictures and not reader_present(catalog, family, [data, *data_places(catalog, data)], own=own_dir):
-                st.parts.append(Part("mmproj", "the picture reader", round(fam_mod.FILES[fam_mod.VISION_FILE][0] / 1e9, 2)))
+                vis_bytes = fam_mod.size_of(fam_mod.VISION_FILE) if family == "glimmer" else fam_mod.FILES[fam_mod.VISION_FILE][0]
+                st.parts.append(Part("mmproj", "the picture reader", round((vis_bytes or 0) / 1e9, 2)))
+            if family == "nemochonk":
+                tok = nemochonk_tokenizer_part(own_dir, [data, *data_places(catalog, data)])
+                if tok is not None:
+                    st.parts.append(tok)
+            if family == "qwen4-35b-a3b" and model:
+                strata_dirs = [Path(d) / "models" / qwen4_family.FAMILY for d in data_places(catalog, data) if d]
+                full = qwen4_ple_part(model, ple, [own_dir, *strata_dirs])
+                if full is not None:
+                    st.parts.append(full)
+                elif qwen4_family.is_gguf_build(model) and qwen4_family.gguf_ple_choice(model, ple) == "default" and not qwen4_family.ple_have_own(model, [own_dir, *strata_dirs])("shard2"):
+                    # the standard table missing from the person's folder: setup downloads it into Strata's folder (the same rule as the chosen one)
+                    st.parts.append(Part("ple", "the standard word table", round(qwen4_family.gguf_files(model)["shard2"][1] / 1e9, 1)))
             return st
         first = _first_gguf(Path(model_path))
         beside = discovery.prepared_beside(first, data_places(catalog, data)) if first else {}     # the model folder's own layout, then --data-dir and the remembered folder (where setup writes the draft layer)
@@ -203,7 +223,27 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
         fp = discovery.footprint(cfg, Path(config))
         st.installed = True
         st.folder = fp.data_dir
+        if family == "qwen4-35b-a3b":
+            from strata_control import qwen4_update
+            st.update = qwen4_update.update_for_config(cfg)             # the v2 Compact / Balanced is a whole install: the v3 update is offered (the mark of the Folder step and the models screen)
         gone = [m for m in fp.missing() if m.kind == "weights"]
+        if family == "qwen4-35b-a3b" and model:
+            from strata_control import qwen4_family as _q4f
+            args = [str(x) for x in (cfg.get("args") or [])]
+            in_use = [Path(args[i + 1]).parent for i, x in enumerate(args[:-1]) if x == "--ple-gguf"]          # the table the config starts with
+            ple_dirs = [*{w.parent for w in fp.weights}, *in_use, cfg.get("own_gguf_dir")]
+            # #10702: if the user switched `--ple` and removed the old PLE table while the newly requested PLE table IS on disk, do not report the whole model as missing.
+            if gone and ple and _q4f.is_gguf_build(model):
+                old_ple = next((Path(args[i + 1]) for i, x in enumerate(args[:-1]) if x == "--ple-gguf"), None)
+                if old_ple is not None and all(m.path == old_ple for m in gone):
+                    need_new = qwen4_ple_part(model, ple, ple_dirs, check_default=(str(ple).strip().lower() == "default"))
+                    if need_new is None:
+                        gone = []
+            if not gone:
+                switching_default = str(ple or "").strip().lower() == "default" and str(cfg.get(_q4f.PLE_CHOICE_KEY) or "").strip().lower() == "bf16"
+                full = qwen4_ple_part(model, ple, ple_dirs, check_default=switching_default)
+                if full is not None:
+                    st.parts.append(full)
         if gone:
             st.installed = False
             st.parts.append(Part("weights", "the model", max(st.total_gb, 0.0)))
@@ -215,14 +255,28 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
         elif family == "inkling-2-mini":
             from strata_control import inkling_family
             v_gb = round(inkling_family.FILES[inkling_family.VISION_FILE][0] / 1e9, 2)
+        elif family == "nemochonk":
+            from strata_control import nemochonk_family
+            v_gb = round(nemochonk_family.FILES[nemochonk_family.VISION_FILE][0] / 1e9, 2)
+        elif family == "glimmer":
+            from strata_control import glimmer_family
+            v_gb = round((glimmer_family.size_of(glimmer_family.VISION_FILE) or 0) / 1e9, 2)
         for m in fp.missing():
             if m.kind == "mtp" and mtp != "off":
                 st.parts.append(Part("mtp", "the draft layer", MTP_FETCH_GB))
             elif m.kind == "mmproj" and wants_pictures:
                 st.parts.append(Part("mmproj", "the picture reader", v_gb))
+        if family == "qwen4-35b-a3b" and mtp == "on" and _q4.is_main_converted_config(cfg):
+            runtime = cfg.get(_q4.MTP_CONFIG_KEY)
+            if not runtime or _q4.mtp_files_missing(runtime, main=True):
+                model_file = _q4.model_arg(cfg["args"])
+                folder = Path(model_file).parent
+                sources = [folder.parent.parent] if folder.parent.name == _q4.MAIN_SUBDIR else []
+                if not _q4.find_mtp(model_file, sources) and not any(p.kind == "mtp" for p in st.parts):
+                    st.parts.append(Part("mtp", "the draft layer", _q4.size_of(_q4.MTP_FILE) / 1e9))
         images = (desc or {}).get("images") if desc is not None else ("cpu" if fp.mmproj else "off")
         if wants_pictures and (images in (None, "off")) and not any(p.kind == "mmproj" for p in st.parts):
-            if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
+            if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer"):
                 own_dir = fp.weights[0].parent if fp.weights else None
                 if not reader_present(catalog, family, [st.folder, *data_places(catalog, data)], own=own_dir):
                     st.parts.append(Part("mmproj", "the picture reader", v_gb))
@@ -231,22 +285,67 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                 have = (base / mmproj_name(catalog, family)) if base else None
                 if have is None or not have.exists():
                     st.parts.append(Part("mmproj", "the picture reader", MMPROJ_GB))
+        if family == "qwen4-35b-a3b" and loop == "on" and backend and model:
+            # The installed config names no Loop adapter, so setup fetches it when this launch runs #10126's check. The plan has to say so
+            # (report on #10047): the missing Loop file is a download the plan left out, and the cache check (find_file) counts here too.
+            from strata_control import qwen4_family as q4
+            if q4.loop_ready(model, backend) and q4.find_file(q4.LOOP_FILE, q4.model_arg(cfg.get("args"))) is None:
+                st.parts.append(Part("loop", "the Loop file", round(q4.size_of(q4.LOOP_FILE) / 1e9, 2)))
         return st
     # not installed: whatever of the weights is in the model's folder counts
     if family and model:
         base = data or Path(catalog.data_dir())
         folder = catalog.model_folder(base, family, model)
-        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
-            from strata_control import hy4_family, inkling_family, ling32_family, qwen4_family
-            fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
+            from strata_control import hy4_family, hy4_gguf, inkling_family, ling32_family, nemochonk_family, qwen4_family
+            if family == "hy4-flash" and hy4_gguf.is_build(model):
+                shards = hy4_gguf.shard_names(model)
+                have_local = hy4_gguf.local_files(folder, model)
+                got_b, miss_b = 0, 0
+                for n in shards:
+                    expected = hy4_gguf.size_of(n) or 0
+                    if n in have_local:
+                        got_b += expected
+                    else:
+                        part = folder / (n + ".part")
+                        try:
+                            if part.is_file():
+                                got_b += min(part.stat().st_size, expected)
+                                miss_b += max(0, expected - part.stat().st_size)
+                            else:
+                                miss_b += expected
+                        except OSError:
+                            miss_b += expected
+                v_size = hy4_gguf.VISION_BYTES
+                v_have = hy4_gguf.VISION_FILE in have_local
+                if wants_pictures and v_have:
+                    got_b += v_size
+                st.on_disk_gb = got_b / 1e9
+                if miss_b > 0:
+                    st.parts.append(Part("weights", "the model", round(miss_b / 1e9, 1)))
+                elif wants_pictures and not v_have and hy4_gguf.companion_sources():
+                    st.parts.append(Part("mmproj", "the picture reader", round(v_size / 1e9, 2)))
+                return st
+            fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else nemochonk_family if family == "nemochonk" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
             if family == "qwen4-35b-a3b" and fam_mod.is_gguf_build(model):      # a GGUF build (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): Unsloth's file, in two shards (shard 2 holds the PLE table), the MTP gguf, the picture reader
                 from strata_control import qwen4_fit
                 gfiles = fam_mod.gguf_files(model)
-                st.on_disk_gb = sum(p.stat().st_size for p in (folder / gfiles[r][0] for r in ("shard1", "shard2")) if p.is_file()) / 1e9
-                if not all((folder / gfiles[r][0]).is_file() for r in ("shard1", "shard2")):
-                    st.parts.append(Part("weights", "the model", max(st.total_gb - st.on_disk_gb, 0.0)))
-                if mtp != "off" and not (folder / fam_mod.gguf_mtp_rt_name(model) / "dense.bin").is_file():          # the drafter is built at install, not downloaded
-                    st.parts.append(Part("mtp", "the draft layer", round(qwen4_fit.gguf_mtp_bytes(model) / 1e9, 2)))
+                disk_ple = next((r for r in ("shard2", fam_mod.gguf_ple_role(model, "bf16")) if (folder / gfiles[r][0]).is_file()), "shard2")
+                st.on_disk_gb = sum(p.stat().st_size for p in (folder / gfiles[r][0] for r in ("shard1", disk_ple)) if p.is_file()) / 1e9
+                # The shared table's size belongs to that file alone. Setup fetches shard 1 and the selected table.
+                roles = ("shard1", "shard2") if fam_mod.gguf_ple_role(model, ple) == "shard2" else ("shard1",)
+                missing = sum(gfiles[r][1] for r in roles if not (folder / gfiles[r][0]).is_file())
+                if missing:
+                    st.parts.append(Part("weights", "the model", round(missing / 1e9, 1)))
+                full = qwen4_ple_part(model, ple, [folder])
+                if full is not None:
+                    st.parts.append(full)
+                if mtp != "off":
+                    if str(backend or "").lower() == "metal":                          # a Mac drafts with Qwen's separate draft layer file (MTP.strata), downloaded unless it is here already
+                        if fam_mod.find_file(fam_mod.MTP_FILE, None, [folder, base / "models" / fam_mod.FAMILY]) is None and not (folder / "mtp" / "rt").is_dir():
+                            st.parts.append(Part("mtp", "the draft layer", round(fam_mod.size_of(fam_mod.MTP_FILE) / 1e9, 2)))
+                    elif qwen4_fit.gguf_mtp_fetch_bytes(model) and not (folder / fam_mod.gguf_mtp_rt_name(model) / "dense.bin").is_file():      # what is downloaded: Qwen's draft-layer
+                        st.parts.append(Part("mtp", "the draft layer", round(qwen4_fit.gguf_mtp_fetch_bytes(model) / 1e9, 2)))      # tensors; a build whose draft layer is in its file: nothing
                 if wants_pictures and not (folder / fam_mod.GGUF_FILES["mmproj"][0]).is_file():
                     st.parts.append(Part("mmproj", "the picture reader", round(qwen4_fit.GGUF_MMPROJ_BYTES / 1e9, 2)))
                 if loop == "on" and fam_mod.loop_ready(model, backend) and not (folder / fam_mod.LOOP_FILE).is_file():
@@ -254,14 +353,19 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                 return st
             weight_names = (fam_mod.files_of(model, False, mtp=mtp != "off", ple=str(ple).upper() if ple else None, loop=loop == "on" and fam_mod.loop_ready(model, backend)) if family == "qwen4-35b-a3b"
                             else fam_mod.files_of(model, False))
+            all_f = getattr(fam_mod, "ALL_FILES", None)
+            fam_files = all_f if isinstance(all_f, dict) else fam_mod.FILES
             got_weights = 0
             missing_weights = 0
             for n in weight_names:
-                expected = fam_mod.FILES[n][0]
+                expected = fam_files[n][0]
                 p = folder / n
                 part = folder / (n + ".part")
                 try:
-                    if p.is_file() and p.stat().st_size == expected and not part.exists():
+                    if p.is_file() and not part.exists() and family == "qwen4-35b-a3b" and fam_mod.generation_of(n, p.stat().st_size) == fam_mod.TIER_V2_NAME:
+                        got_weights += p.stat().st_size          # the earlier v2 Compact / Balanced: a whole, valid install (offered the v3 update, never called missing)
+                        st.update = fam_mod.tier_update(folder, fam_mod.build_of_file(n))
+                    elif p.is_file() and p.stat().st_size == expected and not part.exists():
                         got_weights += expected
                     elif part.is_file():
                         got_weights += min(part.stat().st_size, expected)
@@ -304,6 +408,33 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     return st
 
 
+def qwen4_ple_part(model, ple, dirs, *, check_default: bool = False) -> "Part | None":
+    """The chosen word table (PLE: BF16, or standard when switching back to `default` with `check_default=True`, #10702)
+    as a Download item when missing from `dirs` (or their `ngram/` subfolder). None when already present or not needed."""
+    from strata_control import qwen4_family
+    if not qwen4_family.is_gguf_build(model):
+        return None
+    choice = qwen4_family.gguf_ple_choice(model, ple)
+    if choice == "bf16":
+        role, label = qwen4_family.gguf_ple_role(model, "bf16"), "the full-precision word table"
+    elif check_default and choice == "default":
+        role, label = "shard2", "the standard word table"
+    else:
+        return None
+    name, size = qwen4_family.gguf_files(model)[role][:2]
+    name = name.rsplit("/", 1)[-1]
+    for d in dirs:
+        if not d:
+            continue
+        for f in (Path(d) / name, Path(d) / "ngram" / name):
+            try:
+                if f.is_file() and f.stat().st_size == size:
+                    return None
+            except OSError:
+                pass
+    return Part("ple", label, round(size / 1e9, 1))
+
+
 def _is_file(path: Path) -> bool:
     """Path.is_file() that says no, not PermissionError, for a file below a folder this account may not read (0.2.17: it stopped the Save screen's repaint)."""
     try:
@@ -335,6 +466,17 @@ def mmproj_size(catalog, family: str | None, name: str) -> int | None:
         return int(pin[0]) if pin else None
     except Exception:                                        # noqa: BLE001
         return None
+
+
+def nemochonk_tokenizer_part(own_dir: Path | None, data_folders) -> Part | None:
+    """The NemoChonk tokenizer folder for a pack in the person's own folder (--model-path): None when tokenizer/ is complete beside the pack or in Strata's own <data>/models/nemochonk (where setup
+    fetches it); else the part setup downloads (pinned, ~56 MB).  Live 0.2.35: the plan never listed it and the engine stopped with "the model's tokenizer is missing"."""
+    from strata_control import nemochonk_family as nf
+    places = ([own_dir / "x"] if own_dir else []) + [Path(d) / "models" / nf.FAMILY / "x" for d in (data_folders or []) if d]
+    if any(nf.tokenizer_dir_of(p) is not None for p in places):
+        return None
+    size = sum(int((nf.TOKENIZER_FILES.get(n) or (0,))[0] or 0) for n in nf.TOKENIZER_NEEDED)
+    return Part("tokenizer", "the tokenizer files", round(size / 1e9, 2))
 
 
 def reader_present(catalog, family: str | None, data_folders, own: Path | None = None) -> bool:
