@@ -110,6 +110,8 @@ if(APPLE)
   if(NOT _glimmer_osx_deploy OR _glimmer_osx_deploy STREQUAL "")
     set(_glimmer_osx_deploy "15.0")
   endif()
+  set(STRATA_GLIMMER_METAL_STD "metal3.1" CACHE STRING "Metal language standard for offline shader compilation")
+  set(STRATA_GLIMMER_METAL_MIN_OS "${_glimmer_osx_deploy}" CACHE STRING "Minimum macOS version passed to xcrun metal")
 
   set(_glimmer_metal_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/metal_gen")
   file(MAKE_DIRECTORY "${_glimmer_metal_gen_dir}")
@@ -121,24 +123,24 @@ if(APPLE)
 
   add_custom_command(
     OUTPUT "${_glimmer_metal_quant_air}"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=${_glimmer_osx_deploy} -O3
+    COMMAND xcrun -sdk macosx metal -std=${STRATA_GLIMMER_METAL_STD} -mmacosx-version-min=${STRATA_GLIMMER_METAL_MIN_OS} -O3
             -I "${_glimmer_engine_root}/include"
             -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
             -o "${_glimmer_metal_quant_air}"
     DEPENDS
       "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
       "${_glimmer_engine_root}/include/strata/quant/strata-quant-common.h"
-    COMMENT "Compiling Metal shader glimmer_quant.metal (macosx${_glimmer_osx_deploy})"
+    COMMENT "Compiling Metal shader glimmer_quant.metal (macosx${STRATA_GLIMMER_METAL_MIN_OS}, ${STRATA_GLIMMER_METAL_STD})"
     VERBATIM
   )
 
   add_custom_command(
     OUTPUT "${_glimmer_metal_ops_air}"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=${_glimmer_osx_deploy} -O3
+    COMMAND xcrun -sdk macosx metal -std=${STRATA_GLIMMER_METAL_STD} -mmacosx-version-min=${STRATA_GLIMMER_METAL_MIN_OS} -O3
             -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
             -o "${_glimmer_metal_ops_air}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
-    COMMENT "Compiling Metal shader glimmer_ops.metal (macosx${_glimmer_osx_deploy})"
+    COMMENT "Compiling Metal shader glimmer_ops.metal (macosx${STRATA_GLIMMER_METAL_MIN_OS}, ${STRATA_GLIMMER_METAL_STD})"
     VERBATIM
   )
 
